@@ -2,25 +2,29 @@ from collections.abc import Generator
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends, Query
-from sqlalchemy.orm import Session
+from fastapi import Depends, Query, Request
+from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings
 from app.core.exceptions import NotFoundError
-from app.db.session import SessionLocal
 from app.models import Task
 
 
-def get_db() -> Generator[Session, None, None]:
-    db = SessionLocal()
+def get_db(request: Request) -> Generator[Session, None, None]:
+    factory: sessionmaker[Session] = request.app.state.session_factory
+    db = factory()
     try:
         yield db
     finally:
         db.close()
 
 
+def get_app_settings(request: Request) -> Settings:
+    return request.app.state.settings
+
+
 DbSession = Annotated[Session, Depends(get_db)]
-SettingsDep = Annotated[Settings, Depends(get_settings)]
+SettingsDep = Annotated[Settings, Depends(get_app_settings)]
 
 
 class Pagination:

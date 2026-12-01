@@ -1,16 +1,35 @@
-from datetime import UTC, datetime
+import base64
+import csv
+import hashlib
+import io
+import json
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Response, status
-from sqlalchemy import func, or_, select
+from fastapi import APIRouter, BackgroundTasks, Header, Query, Request, Response, status
+from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.api.deps import DbSession, PaginationDep, TaskDep
-from app.core.exceptions import BadRequestError, NotFoundError
-from app.models import Task, User
-from app.schemas.common import Page
-from app.schemas.task import TaskCreate, TaskRead, TaskStatus, TaskUpdate
+from app.api.deps import DbSession, PaginationDep, SettingsDep, TaskDep
+from app.core.exceptions import (
+    BadRequestError,
+    IdempotencyConflictError,
+    NotFoundError,
+    PayloadTooLargeError,
+)
+from app.models import IdempotencyRecord, Job, Task, User
+from app.schemas.common import CursorPage, Page
+from app.schemas.job import JobAccepted, TaskImport
+from app.schemas.task import (
+    BulkTaskCreate,
+    TaskCreate,
+    TaskRead,
+    TaskStatus,
+    TaskUpdate,
+)
+from app.services.jobs import run_import_job
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
@@ -48,13 +67,86 @@ def _order_by(sort: str):
     return column.desc() if descending else column.asc()
 
 
+def _offset_page(
+    db: DbSession,
+    conditions: list[ColumnElement[bool]],
+    limit: int,
+    offset: int,
+    sort: str,
+) -> Page[TaskRead]:
+    total = db.scalar(select(func.count()).select_from(Task).where(*conditions)) or 0
+    tasks = db.scalars(
+        select(Task)
+        .where(*conditions)
+        .order_by(_order_by(sort), Task.id.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return Page[TaskRead](
+        items=[TaskRead.model_validate(task) for task in tasks],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+def _encode_cursor(task: Task) -> str:
+    payload = json.dumps(
+        {"created_at": task.created_at.isoformat(), "id": str(task.id)},
+        separators=(",", ":"),
+    )
+    return base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str) -> tuple[datetime, UUID]:
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded))
+        return datetime.fromisoformat(payload["created_at"]), UUID(payload["id"])
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise BadRequestError("Invalid cursor") from exc
+
+
+def _request_hash(payload: TaskCreate) -> str:
+    raw = json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 @router.post(
     "",
     response_model=TaskRead,
     status_code=status.HTTP_201_CREATED,
     summary="Create a task",
 )
-def create_task(payload: TaskCreate, db: DbSession) -> Task:
+def create_task(
+    payload: TaskCreate,
+    db: DbSession,
+    settings: SettingsDep,
+    idempotency_key: Annotated[
+        str | None,
+        Header(alias="Idempotency-Key", min_length=8, max_length=255),
+    ] = None,
+) -> Task | JSONResponse:
+    now = datetime.now(UTC)
+    request_hash = _request_hash(payload)
+
+    if idempotency_key:
+        record = db.get(IdempotencyRecord, idempotency_key)
+        if record is not None:
+            if record.expires_at <= now:
+                db.delete(record)
+                db.flush()
+            elif record.request_hash != request_hash:
+                raise IdempotencyConflictError(
+                    "This Idempotency-Key was already used with a different request body"
+                )
+            else:
+                return JSONResponse(
+                    status_code=record.status_code,
+                    content=record.response_body,
+                    headers={"Idempotent-Replayed": "true"},
+                )
+
     if db.get(User, payload.owner_id) is None:
         raise NotFoundError("Owner not found")
 
@@ -65,12 +157,25 @@ def create_task(payload: TaskCreate, db: DbSession) -> Task:
         status=payload.status,
     )
     db.add(task)
+    db.flush()
+
+    if idempotency_key:
+        db.add(
+            IdempotencyRecord(
+                key=idempotency_key,
+                request_hash=request_hash,
+                status_code=status.HTTP_201_CREATED,
+                response_body=TaskRead.model_validate(task).model_dump(mode="json"),
+                expires_at=now + timedelta(seconds=settings.idempotency_ttl_seconds),
+            )
+        )
+
     db.commit()
     db.refresh(task)
     return task
 
 
-@router.get("", response_model=Page[TaskRead], summary="List tasks")
+@router.get("", response_model=Page[TaskRead], summary="List tasks with offset pagination")
 def list_tasks(
     pagination: PaginationDep,
     db: DbSession,
@@ -85,20 +190,191 @@ def list_tasks(
         str, Query(description="created_at, -created_at, title, updated_at")
     ] = "created_at",
 ) -> Page[TaskRead]:
+    return _offset_page(
+        db,
+        _conditions(owner_id, status_filter, q),
+        pagination.limit,
+        pagination.offset,
+        sort,
+    )
+
+
+@router.get("/cursor", response_model=CursorPage[TaskRead], summary="List tasks with a cursor")
+def list_tasks_cursor(
+    db: DbSession,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    cursor: Annotated[str | None, Query(description="Opaque cursor from next_cursor")] = None,
+    owner_id: Annotated[UUID | None, Query(description="Filter by owner")] = None,
+    status_filter: Annotated[
+        TaskStatus | None, Query(alias="status", description="Filter by status")
+    ] = None,
+    q: Annotated[
+        str | None, Query(max_length=100, description="Search title and description")
+    ] = None,
+) -> CursorPage[TaskRead]:
     conditions = _conditions(owner_id, status_filter, q)
-    total = db.scalar(select(func.count()).select_from(Task).where(*conditions)) or 0
+    if cursor:
+        created_at, task_id = _decode_cursor(cursor)
+        conditions.append(
+            or_(
+                Task.created_at < created_at,
+                and_(Task.created_at == created_at, Task.id < task_id),
+            )
+        )
+
     tasks = db.scalars(
         select(Task)
         .where(*conditions)
-        .order_by(_order_by(sort), Task.id.desc())
-        .limit(pagination.limit)
-        .offset(pagination.offset)
+        .order_by(Task.created_at.desc(), Task.id.desc())
+        .limit(limit + 1)
     ).all()
-    return Page[TaskRead](
-        items=[TaskRead.model_validate(task) for task in tasks],
-        total=total,
-        limit=pagination.limit,
-        offset=pagination.offset,
+    has_more = len(tasks) > limit
+    items = tasks[:limit]
+    next_cursor = _encode_cursor(items[-1]) if has_more and items else None
+    return CursorPage[TaskRead](
+        items=[TaskRead.model_validate(task) for task in items],
+        next_cursor=next_cursor,
+        has_more=has_more,
+    )
+
+
+@router.get("/export.csv", summary="Stream tasks as CSV")
+def export_tasks(
+    request: Request,
+    owner_id: Annotated[UUID | None, Query(description="Filter by owner")] = None,
+    status_filter: Annotated[
+        TaskStatus | None, Query(alias="status", description="Filter by status")
+    ] = None,
+) -> StreamingResponse:
+    conditions = _conditions(owner_id, status_filter, None)
+    session_factory = request.app.state.session_factory
+
+    def rows():
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(["id", "owner_id", "title", "status", "created_at"])
+        yield buffer.getvalue()
+        buffer.seek(0)
+        buffer.truncate(0)
+
+        with session_factory() as db:
+            result = db.scalars(
+                select(Task).where(*conditions).order_by(Task.created_at.asc())
+            ).yield_per(100)
+            for task in result:
+                writer.writerow(
+                    [task.id, task.owner_id, task.title, task.status, task.created_at]
+                )
+                yield buffer.getvalue()
+                buffer.seek(0)
+                buffer.truncate(0)
+
+    return StreamingResponse(
+        rows(),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=tasks.csv"},
+    )
+
+
+@router.get(
+    "/legacy",
+    response_model=Page[TaskRead],
+    deprecated=True,
+    summary="Deprecated offset-paginated task list",
+)
+def legacy_list_tasks(
+    pagination: PaginationDep,
+    db: DbSession,
+    response: Response,
+    owner_id: Annotated[UUID | None, Query(description="Filter by owner")] = None,
+    status_filter: Annotated[
+        TaskStatus | None, Query(alias="status", description="Filter by status")
+    ] = None,
+) -> Page[TaskRead]:
+    response.headers["Deprecation"] = "true"
+    response.headers["Sunset"] = "Wed, 31 Dec 2026 23:59:59 GMT"
+    response.headers["Link"] = '</api/v1/tasks>; rel="successor-version"'
+    return _offset_page(
+        db,
+        _conditions(owner_id, status_filter, None),
+        pagination.limit,
+        pagination.offset,
+        "created_at",
+    )
+
+
+@router.post(
+    "/bulk",
+    response_model=list[TaskRead],
+    status_code=status.HTTP_201_CREATED,
+    summary="Create up to 100 tasks in one transaction",
+)
+def bulk_create_tasks(
+    payload: BulkTaskCreate,
+    db: DbSession,
+    settings: SettingsDep,
+) -> list[Task]:
+    if len(payload.tasks) > settings.max_bulk_tasks:
+        raise PayloadTooLargeError(f"At most {settings.max_bulk_tasks} tasks per request")
+    if db.get(User, payload.owner_id) is None:
+        raise NotFoundError("Owner not found")
+
+    tasks = [
+        Task(
+            owner_id=payload.owner_id,
+            title=item.title,
+            description=item.description,
+            status=item.status,
+        )
+        for item in payload.tasks
+    ]
+    db.add_all(tasks)
+    db.commit()
+    for task in tasks:
+        db.refresh(task)
+    return tasks
+
+
+@router.post(
+    "/import",
+    response_model=JobAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Start an asynchronous task import",
+)
+def import_tasks(
+    payload: TaskImport,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    db: DbSession,
+    settings: SettingsDep,
+) -> JobAccepted:
+    if len(payload.titles) > settings.max_bulk_tasks:
+        raise PayloadTooLargeError(f"At most {settings.max_bulk_tasks} titles per import")
+    if db.get(User, payload.owner_id) is None:
+        raise NotFoundError("Owner not found")
+
+    job = Job(
+        owner_id=payload.owner_id,
+        kind="task_import",
+        status="queued",
+        total=len(payload.titles),
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+
+    background_tasks.add_task(
+        run_import_job,
+        job.id,
+        payload.owner_id,
+        payload.titles,
+        request.app.state.session_factory,
+        settings.job_step_delay_seconds,
+    )
+    return JobAccepted(
+        job_id=job.id,
+        status="queued",
+        status_url=f"/api/v1/jobs/{job.id}",
     )
 
 

@@ -1,6 +1,12 @@
 from functools import lru_cache
+from typing import Literal
 
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+Environment = Literal["development", "test", "staging", "production"]
+
+DEFAULT_DEV_SECRET = "dev-only-change-me-0123456789abcdef"
 
 
 class Settings(BaseSettings):
@@ -8,14 +14,40 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        case_sensitive=False,
     )
 
     app_name: str = "Task API"
-    environment: str = "development"
+    environment: Environment = "development"
     debug: bool = False
     api_v1_prefix: str = "/api/v1"
     database_url: str = "postgresql+psycopg://app:app@localhost:5433/app"
     test_database_url: str = "postgresql+psycopg://app:app@localhost:5433/ch06_test"
+    secret_key: SecretStr = Field(default=SecretStr(DEFAULT_DEV_SECRET), min_length=32)
+    log_level: str = "INFO"
+    cors_origins: list[str] = []
+    docs_enabled: bool = True
+    idempotency_ttl_seconds: int = 86_400
+    job_step_delay_seconds: float = 0.05
+    max_bulk_tasks: int = 100
+
+    @field_validator("log_level")
+    @classmethod
+    def normalize_log_level(cls, value: str) -> str:
+        value = value.upper()
+        allowed = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+        if value not in allowed:
+            raise ValueError(f"log_level must be one of: {', '.join(sorted(allowed))}")
+        return value
+
+    @model_validator(mode="after")
+    def guard_production(self) -> "Settings":
+        if self.environment == "production":
+            if self.secret_key.get_secret_value() == DEFAULT_DEV_SECRET:
+                raise ValueError("SECRET_KEY must be set to a non-default value in production")
+            if self.debug:
+                raise ValueError("DEBUG must be false in production")
+        return self
 
 
 @lru_cache

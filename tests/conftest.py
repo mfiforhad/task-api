@@ -31,7 +31,12 @@ def create_schema() -> Generator[None, None, None]:
 def clean_tables() -> Generator[None, None, None]:
     yield
     with test_engine.begin() as connection:
-        connection.execute(text("TRUNCATE comments, tasks, users RESTART IDENTITY CASCADE"))
+        connection.execute(
+            text(
+                "TRUNCATE jobs, idempotency_records, comments, tasks, users "
+                "RESTART IDENTITY CASCADE"
+            )
+        )
 
 
 @pytest.fixture
@@ -47,6 +52,7 @@ def client(db_session: Session) -> Generator[TestClient, None, None]:
 
     app.dependency_overrides[get_db] = override_get_db
     with TestClient(app) as test_client:
+        app.state.session_factory = TestingSessionLocal
         yield test_client
     app.dependency_overrides.clear()
 

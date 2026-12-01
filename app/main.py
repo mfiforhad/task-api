@@ -1,74 +1,78 @@
-import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.errors import install_error_handlers
 from app.api.v1.router import router as v1_router
-from app.core.config import get_settings
-from app.core.exceptions import AppError
-from app.db.session import engine
-
-settings = get_settings()
-
-
-@asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    yield
-    engine.dispose()
+from app.core.config import Settings, get_settings
+from app.core.logging import configure_logging
+from app.core.middleware import RequestContextMiddleware
+from app.db.session import build_engine, build_session_factory
 
 
-app = FastAPI(
-    title=settings.app_name,
-    version="1.0.0",
-    description=(
-        "A Task API built while learning FastAPI fundamentals. "
-        "Interactive docs are at /docs and the OpenAPI schema is at /openapi.json."
-    ),
-    lifespan=lifespan,
-    openapi_tags=[
-        {"name": "meta", "description": "Service metadata."},
-        {"name": "health", "description": "Health and readiness checks."},
-        {"name": "users", "description": "User registration and lookup."},
-        {"name": "tasks", "description": "Create, read, update, and soft-delete tasks."},
-    ],
-)
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    configure_logging(settings.log_level)
 
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        engine = build_engine(settings)
+        app.state.settings = settings
+        app.state.engine = engine
+        app.state.session_factory = build_session_factory(engine)
+        yield
+        engine.dispose()
 
-@app.exception_handler(AppError)
-async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"detail": exc.detail, "code": exc.code},
+    app = FastAPI(
+        title=settings.app_name,
+        version="1.1.0",
+        description=(
+            "A professional Task API: validated settings, structured logs, "
+            "RFC 9457 problem details, cursor pagination, idempotency keys, "
+            "and long-running jobs."
+        ),
+        lifespan=lifespan,
+        docs_url="/docs" if settings.docs_enabled else None,
+        redoc_url="/redoc" if settings.docs_enabled else None,
+        openapi_url="/openapi.json" if settings.docs_enabled else None,
+        openapi_tags=[
+            {"name": "meta", "description": "Service metadata."},
+            {"name": "health", "description": "Health and readiness checks."},
+            {"name": "users", "description": "User registration and lookup."},
+            {"name": "tasks", "description": "Task CRUD, cursor pagination, export, and import."},
+            {"name": "jobs", "description": "Long-running job status."},
+        ],
     )
 
+    if settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.cors_origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
-@app.middleware("http")
-async def add_process_time_header(
-    request: Request,
-    call_next: Callable[[Request], Awaitable[Response]],
-) -> Response:
-    started = time.perf_counter()
-    response = await call_next(request)
-    elapsed_ms = (time.perf_counter() - started) * 1000
-    response.headers["X-Process-Time-Ms"] = f"{elapsed_ms:.2f}"
-    return response
+    app.add_middleware(RequestContextMiddleware)
+    install_error_handlers(app)
+    app.include_router(v1_router, prefix=settings.api_v1_prefix)
+
+    @app.get("/", tags=["meta"], summary="Service metadata")
+    def root() -> dict[str, str]:
+        return {
+            "name": settings.app_name,
+            "version": "1.1.0",
+            "docs": "/docs" if settings.docs_enabled else "disabled",
+            "api": settings.api_v1_prefix,
+        }
+
+    @app.get("/version", tags=["meta"], summary="Service version")
+    def version() -> dict[str, str]:
+        return {"version": "1.1.0"}
+
+    return app
 
 
-app.include_router(v1_router, prefix=settings.api_v1_prefix)
-
-
-@app.get("/", tags=["meta"], summary="Service metadata")
-def root() -> dict[str, str]:
-    return {
-        "name": settings.app_name,
-        "version": "1.0.0",
-        "docs": "/docs",
-        "api": settings.api_v1_prefix,
-    }
-
-
-@app.get("/version", tags=["meta"], summary="Service version")
-def version() -> dict[str, str]:
-    return {"version": "1.0.0"}
+app = create_app()
