@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -22,16 +23,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.settings = settings
         app.state.engine = engine
         app.state.session_factory = build_session_factory(engine)
+        app.state.http_client = httpx.AsyncClient(timeout=settings.integration_timeout_seconds)
         yield
-        engine.dispose()
+        await app.state.http_client.aclose()
+        await engine.dispose()
 
     app = FastAPI(
         title=settings.app_name,
-        version="1.2.0",
+        version="1.3.0",
         description=(
             "A professional Task API: validated settings, structured logs, "
             "RFC 9457 problem details, cursor pagination, idempotency keys, "
-            "long-running jobs, and authentication."
+            "long-running jobs, authentication, and async I/O."
         ),
         lifespan=lifespan,
         docs_url="/docs" if settings.docs_enabled else None,
@@ -44,6 +47,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             {"name": "users", "description": "Admin-only user lookup."},
             {"name": "tasks", "description": "Task CRUD, cursor pagination, export, and import."},
             {"name": "jobs", "description": "Long-running job status."},
+            {"name": "integrations", "description": "Concurrent external service health."},
         ],
     )
 
@@ -65,14 +69,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def root() -> dict[str, str]:
         return {
             "name": settings.app_name,
-            "version": "1.2.0",
+            "version": "1.3.0",
             "docs": "/docs" if settings.docs_enabled else "disabled",
             "api": settings.api_v1_prefix,
         }
 
     @app.get("/version", tags=["meta"], summary="Service version")
     def version() -> dict[str, str]:
-        return {"version": "1.2.0"}
+        return {"version": "1.3.0"}
 
     return app
 

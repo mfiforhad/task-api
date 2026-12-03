@@ -1,11 +1,12 @@
-from collections.abc import Generator
+from collections.abc import AsyncGenerator
 from typing import Annotated
 from uuid import UUID
 
+import httpx
 import jwt
 from fastapi import Depends, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.exceptions import ForbiddenError, NotFoundError, UnauthorizedError
@@ -14,26 +15,28 @@ from app.core.security import ACCESS_TOKEN, decode_token
 from app.models import Task, User
 
 
-def get_db(request: Request) -> Generator[Session, None, None]:
-    factory: sessionmaker[Session] = request.app.state.session_factory
-    db = factory()
-    try:
+async def get_db(request: Request) -> AsyncGenerator[AsyncSession, None]:
+    factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
+    async with factory() as db:
         yield db
-    finally:
-        db.close()
 
 
 def get_app_settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
-DbSession = Annotated[Session, Depends(get_db)]
+def get_http_client(request: Request) -> httpx.AsyncClient:
+    return request.app.state.http_client
+
+
+DbSession = Annotated[AsyncSession, Depends(get_db)]
 SettingsDep = Annotated[Settings, Depends(get_app_settings)]
+HttpClient = Annotated[httpx.AsyncClient, Depends(get_http_client)]
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
-def get_current_user(
+async def get_current_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     db: DbSession,
     settings: SettingsDep,
@@ -59,7 +62,7 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
-    user = db.get(User, user_id)
+    user = await db.get(User, user_id)
     if user is None or not user.is_active:
         raise UnauthorizedError(
             "User is not active",
@@ -93,8 +96,8 @@ class Pagination:
 PaginationDep = Annotated[Pagination, Depends()]
 
 
-def get_task_or_404(task_id: UUID, db: DbSession, current_user: CurrentUser) -> Task:
-    task = db.get(Task, task_id)
+async def get_task_or_404(task_id: UUID, db: DbSession, current_user: CurrentUser) -> Task:
+    task = await db.get(Task, task_id)
     if task is None or task.deleted_at is not None:
         raise NotFoundError("Task not found")
     if not is_admin(current_user.role) and task.owner_id != current_user.id:

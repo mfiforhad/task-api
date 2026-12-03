@@ -79,20 +79,22 @@ def _order_by(sort: str):
     return column.desc() if descending else column.asc()
 
 
-def _offset_page(
+async def _offset_page(
     db: DbSession,
     conditions: list[ColumnElement[bool]],
     limit: int,
     offset: int,
     sort: str,
 ) -> Page[TaskRead]:
-    total = db.scalar(select(func.count()).select_from(Task).where(*conditions)) or 0
-    tasks = db.scalars(
-        select(Task)
-        .where(*conditions)
-        .order_by(_order_by(sort), Task.id.desc())
-        .limit(limit)
-        .offset(offset)
+    total = await db.scalar(select(func.count()).select_from(Task).where(*conditions)) or 0
+    tasks = (
+        await db.scalars(
+            select(Task)
+            .where(*conditions)
+            .order_by(_order_by(sort), Task.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
     ).all()
     return Page[TaskRead](
         items=[TaskRead.model_validate(task) for task in tasks],
@@ -130,7 +132,7 @@ def _request_hash(payload: TaskCreate) -> str:
     status_code=status.HTTP_201_CREATED,
     summary="Create a task",
 )
-def create_task(
+async def create_task(
     payload: TaskCreate,
     db: DbSession,
     settings: SettingsDep,
@@ -147,11 +149,11 @@ def create_task(
     request_hash = _request_hash(payload)
 
     if idempotency_key:
-        record = db.get(IdempotencyRecord, idempotency_key)
+        record = await db.get(IdempotencyRecord, idempotency_key)
         if record is not None:
             if record.expires_at <= now:
-                db.delete(record)
-                db.flush()
+                await db.delete(record)
+                await db.flush()
             elif record.request_hash != request_hash:
                 raise IdempotencyConflictError(
                     "This Idempotency-Key was already used with a different request body"
@@ -163,7 +165,7 @@ def create_task(
                     headers={"Idempotent-Replayed": "true"},
                 )
 
-    if db.get(User, owner_id) is None:
+    if await db.get(User, owner_id) is None:
         raise NotFoundError("Owner not found")
 
     task = Task(
@@ -173,7 +175,7 @@ def create_task(
         status=payload.status,
     )
     db.add(task)
-    db.flush()
+    await db.flush()
 
     if idempotency_key:
         db.add(
@@ -187,15 +189,15 @@ def create_task(
         )
 
     try:
-        db.commit()
+        await db.commit()
     except IntegrityError:
         # Two concurrent requests can both pass the read above and race to insert
         # the same primary key. The loser rolls back its task and replays the
         # winner's stored response instead of leaking a 500.
-        db.rollback()
+        await db.rollback()
         if idempotency_key is None:
             raise
-        record = db.get(IdempotencyRecord, idempotency_key)
+        record = await db.get(IdempotencyRecord, idempotency_key)
         if record is None:
             raise
         if record.request_hash != request_hash:
@@ -208,12 +210,12 @@ def create_task(
             headers={"Idempotent-Replayed": "true"},
         )
 
-    db.refresh(task)
+    await db.refresh(task)
     return task
 
 
 @router.get("", response_model=Page[TaskRead], summary="List tasks with offset pagination")
-def list_tasks(
+async def list_tasks(
     pagination: PaginationDep,
     db: DbSession,
     current_user: CurrentUser,
@@ -228,7 +230,7 @@ def list_tasks(
         str, Query(description="created_at, -created_at, title, updated_at")
     ] = "created_at",
 ) -> Page[TaskRead]:
-    return _offset_page(
+    return await _offset_page(
         db,
         _conditions(_effective_owner(current_user, owner_id), status_filter, q),
         pagination.limit,
@@ -238,7 +240,7 @@ def list_tasks(
 
 
 @router.get("/cursor", response_model=CursorPage[TaskRead], summary="List tasks with a cursor")
-def list_tasks_cursor(
+async def list_tasks_cursor(
     db: DbSession,
     current_user: CurrentUser,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
@@ -261,11 +263,13 @@ def list_tasks_cursor(
             )
         )
 
-    tasks = db.scalars(
-        select(Task)
-        .where(*conditions)
-        .order_by(Task.created_at.desc(), Task.id.desc())
-        .limit(limit + 1)
+    tasks = (
+        await db.scalars(
+            select(Task)
+            .where(*conditions)
+            .order_by(Task.created_at.desc(), Task.id.desc())
+            .limit(limit + 1)
+        )
     ).all()
     has_more = len(tasks) > limit
     items = tasks[:limit]
@@ -278,7 +282,7 @@ def list_tasks_cursor(
 
 
 @router.get("/export.csv", summary="Stream tasks as CSV")
-def export_tasks(
+async def export_tasks(
     request: Request,
     current_user: CurrentUser,
     owner_id: Annotated[UUID | None, Query(description="Filter by owner")] = None,
@@ -289,7 +293,7 @@ def export_tasks(
     conditions = _conditions(_effective_owner(current_user, owner_id), status_filter, None)
     session_factory = request.app.state.session_factory
 
-    def rows():
+    async def rows():
         buffer = io.StringIO()
         writer = csv.writer(buffer)
         writer.writerow(["id", "owner_id", "title", "status", "created_at"])
@@ -297,11 +301,14 @@ def export_tasks(
         buffer.seek(0)
         buffer.truncate(0)
 
-        with session_factory() as db:
-            result = db.scalars(
-                select(Task).where(*conditions).order_by(Task.created_at.asc())
-            ).yield_per(100)
-            for task in result:
+        async with session_factory() as db:
+            result = await db.stream_scalars(
+                select(Task)
+                .where(*conditions)
+                .order_by(Task.created_at.asc())
+                .execution_options(yield_per=100)
+            )
+            async for task in result:
                 writer.writerow(
                     [task.id, task.owner_id, task.title, task.status, task.created_at]
                 )
@@ -322,7 +329,7 @@ def export_tasks(
     deprecated=True,
     summary="Deprecated offset-paginated task list",
 )
-def legacy_list_tasks(
+async def legacy_list_tasks(
     pagination: PaginationDep,
     db: DbSession,
     response: Response,
@@ -335,7 +342,7 @@ def legacy_list_tasks(
     response.headers["Deprecation"] = "true"
     response.headers["Sunset"] = "Wed, 31 Dec 2026 23:59:59 GMT"
     response.headers["Link"] = '</api/v1/tasks>; rel="successor-version"'
-    return _offset_page(
+    return await _offset_page(
         db,
         _conditions(_effective_owner(current_user, owner_id), status_filter, None),
         pagination.limit,
@@ -350,7 +357,7 @@ def legacy_list_tasks(
     status_code=status.HTTP_201_CREATED,
     summary="Create up to 100 tasks in one transaction",
 )
-def bulk_create_tasks(
+async def bulk_create_tasks(
     payload: BulkTaskCreate,
     db: DbSession,
     settings: SettingsDep,
@@ -360,7 +367,7 @@ def bulk_create_tasks(
         raise PayloadTooLargeError(f"At most {settings.max_bulk_tasks} tasks per request")
     owner_id = _effective_owner(current_user, payload.owner_id)
     assert owner_id is not None
-    if db.get(User, owner_id) is None:
+    if await db.get(User, owner_id) is None:
         raise NotFoundError("Owner not found")
 
     tasks = [
@@ -373,9 +380,9 @@ def bulk_create_tasks(
         for item in payload.tasks
     ]
     db.add_all(tasks)
-    db.commit()
+    await db.commit()
     for task in tasks:
-        db.refresh(task)
+        await db.refresh(task)
     return tasks
 
 
@@ -385,7 +392,7 @@ def bulk_create_tasks(
     status_code=status.HTTP_202_ACCEPTED,
     summary="Start an asynchronous task import",
 )
-def import_tasks(
+async def import_tasks(
     payload: TaskImport,
     background_tasks: BackgroundTasks,
     request: Request,
@@ -397,7 +404,7 @@ def import_tasks(
         raise PayloadTooLargeError(f"At most {settings.max_bulk_tasks} titles per import")
     owner_id = _effective_owner(current_user, payload.owner_id)
     assert owner_id is not None
-    if db.get(User, owner_id) is None:
+    if await db.get(User, owner_id) is None:
         raise NotFoundError("Owner not found")
 
     job = Job(
@@ -407,8 +414,8 @@ def import_tasks(
         total=len(payload.titles),
     )
     db.add(job)
-    db.commit()
-    db.refresh(job)
+    await db.commit()
+    await db.refresh(job)
 
     background_tasks.add_task(
         run_import_job,
@@ -426,12 +433,12 @@ def import_tasks(
 
 
 @router.get("/{task_id}", response_model=TaskRead, summary="Get one task")
-def get_task(task: TaskDep) -> Task:
+async def get_task(task: TaskDep) -> Task:
     return task
 
 
 @router.patch("/{task_id}", response_model=TaskRead, summary="Update a task")
-def update_task(payload: TaskUpdate, task: TaskDep, db: DbSession) -> Task:
+async def update_task(payload: TaskUpdate, task: TaskDep, db: DbSession) -> Task:
     updates = payload.model_dump(exclude_unset=True)
     if updates.get("title") is None and "title" in updates:
         raise BadRequestError("title cannot be null")
@@ -439,13 +446,13 @@ def update_task(payload: TaskUpdate, task: TaskDep, db: DbSession) -> Task:
         raise BadRequestError("status cannot be null")
     for field, value in updates.items():
         setattr(task, field, value)
-    db.commit()
-    db.refresh(task)
+    await db.commit()
+    await db.refresh(task)
     return task
 
 
 @router.delete("/{task_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Soft-delete a task")
-def delete_task(task: TaskDep, db: DbSession) -> Response:
+async def delete_task(task: TaskDep, db: DbSession) -> Response:
     task.deleted_at = datetime.now(UTC)
-    db.commit()
+    await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

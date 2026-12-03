@@ -12,8 +12,8 @@ router = APIRouter(prefix="/jobs", tags=["jobs"])
 
 
 @router.get("/{job_id}", response_model=JobRead, summary="Get job status")
-def get_job(job_id: UUID, db: DbSession, current_user: CurrentUser) -> Job:
-    job = db.get(Job, job_id)
+async def get_job(job_id: UUID, db: DbSession, current_user: CurrentUser) -> Job:
+    job = await db.get(Job, job_id)
     if job is None:
         raise NotFoundError("Job not found")
     if not is_admin(current_user.role) and job.owner_id != current_user.id:

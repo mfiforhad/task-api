@@ -1,12 +1,23 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["development", "test", "staging", "production"]
 
 DEFAULT_DEV_SECRET = "dev-only-change-me-0123456789abcdef"
+
+
+def _async_database_url(url: str) -> str:
+    if url.startswith("postgresql+psycopg://"):
+        return url.replace("postgresql+psycopg://", "postgresql+asyncpg://", 1)
+    return url
+
+
+class IntegrationTarget(BaseModel):
+    name: str
+    url: str
 
 
 class Settings(BaseSettings):
@@ -30,6 +41,15 @@ class Settings(BaseSettings):
     idempotency_ttl_seconds: int = 86_400
     job_step_delay_seconds: float = 0.05
     max_bulk_tasks: int = 100
+    integration_timeout_seconds: float = 2.0
+    integration_max_concurrency: int = 5
+    integration_targets: list[IntegrationTarget] = Field(
+        default_factory=lambda: [
+            IntegrationTarget(name="payments", url="https://example.test/payments/health"),
+            IntegrationTarget(name="inventory", url="https://example.test/inventory/health"),
+            IntegrationTarget(name="shipping", url="https://example.test/shipping/health"),
+        ]
+    )
 
     jwt_issuer: str = "task-api"
     jwt_audience: str = "task-api-users"
@@ -45,6 +65,14 @@ class Settings(BaseSettings):
     smtp_port: int = 1025
     smtp_from: str = "no-reply@taskapi.local"
     email_links_base_url: str = "http://localhost:8000"
+
+    @property
+    def async_database_url(self) -> str:
+        return _async_database_url(self.database_url)
+
+    @property
+    def test_async_database_url(self) -> str:
+        return _async_database_url(self.test_database_url)
 
     @field_validator("log_level")
     @classmethod

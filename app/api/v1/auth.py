@@ -4,7 +4,8 @@ import jwt
 from fastapi import APIRouter, Request, Response, status
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import CurrentUser, DbSession, SettingsDep
 from app.core.config import Settings
@@ -72,7 +73,7 @@ def _clear_refresh_cookie(response: Response) -> None:
 
 
 def _store_refresh_token(
-    db: Session,
+    db: AsyncSession,
     *,
     user: User,
     settings: Settings,
@@ -102,7 +103,9 @@ def _token_response(user: User, access_token: str, settings: Settings) -> TokenR
     )
 
 
-def _send_action_link(settings: Settings, user: User, purpose: str, raw_token: str) -> None:
+async def _send_action_link(
+    settings: Settings, user: User, purpose: str, raw_token: str
+) -> None:
     if purpose == PURPOSE_VERIFY_EMAIL:
         path = "verify-email"
         subject = "Verify your Task API email"
@@ -118,11 +121,11 @@ def _send_action_link(settings: Settings, user: User, purpose: str, raw_token: s
         f"{action} your account by opening this link:\n{link}\n\n"
         "If you did not request this, you can ignore the message.\n"
     )
-    send_email(settings, user.email, subject, body)
+    await run_in_threadpool(send_email, settings, user.email, subject, body)
 
 
-def _issue_action_token(
-    db: Session,
+async def _issue_action_token(
+    db: AsyncSession,
     *,
     user: User,
     purpose: str,
@@ -138,7 +141,7 @@ def _issue_action_token(
             expires_at=_now() + timedelta(minutes=ttl_minutes),
         )
     )
-    _send_action_link(settings, user, purpose, raw)
+    await _send_action_link(settings, user, purpose, raw)
     return raw
 
 
@@ -148,17 +151,17 @@ def _issue_action_token(
     status_code=status.HTTP_201_CREATED,
     summary="Register an unverified account",
 )
-def register(
+async def register(
     payload: RegisterRequest, request: Request, db: DbSession, settings: SettingsDep
 ) -> User:
     email = str(payload.email)
-    existing = db.scalar(select(User).where(func.lower(User.email) == email.lower()))
+    existing = await db.scalar(select(User).where(func.lower(User.email) == email.lower()))
     if existing is not None:
         raise ConflictError("A user with this email already exists")
 
     user = User(
         email=email,
-        hashed_password=hash_password(payload.password),
+        hashed_password=await run_in_threadpool(hash_password, payload.password),
         display_name=payload.display_name,
         full_name=payload.full_name,
         role="member",
@@ -167,12 +170,12 @@ def register(
     )
     db.add(user)
     try:
-        db.flush()
+        await db.flush()
     except IntegrityError:
-        db.rollback()
+        await db.rollback()
         raise ConflictError("A user with this email already exists") from None
 
-    _issue_action_token(
+    await _issue_action_token(
         db,
         user=user,
         purpose=PURPOSE_VERIFY_EMAIL,
@@ -180,8 +183,8 @@ def register(
         settings=settings,
     )
     record_audit(db, action="user.register", outcome="success", user_id=user.id, request=request)
-    db.commit()
-    db.refresh(user)
+    await db.commit()
+    await db.refresh(user)
     return user
 
 
@@ -190,11 +193,11 @@ def register(
     response_model=MessageResponse,
     summary="Consume an email verification token",
 )
-def verify_email(
+async def verify_email(
     payload: VerifyEmailRequest, request: Request, db: DbSession
 ) -> MessageResponse:
     now = _now()
-    token = db.scalar(
+    token = await db.scalar(
         select(ActionToken).where(ActionToken.token_hash == hash_token(payload.token))
     )
     if (
@@ -205,19 +208,19 @@ def verify_email(
     ):
         raise BadRequestError("Invalid or expired verification token")
 
-    user = db.get(User, token.user_id)
+    user = await db.get(User, token.user_id)
     if user is None:
         raise BadRequestError("Invalid or expired verification token")
 
     user.is_verified = True
     token.used_at = now
     record_audit(db, action="email.verify", outcome="success", user_id=user.id, request=request)
-    db.commit()
+    await db.commit()
     return MessageResponse(message="Email verified. You can sign in now.")
 
 
 @router.post("/login", response_model=TokenResponse, summary="Exchange credentials for tokens")
-def login(
+async def login(
     payload: LoginRequest,
     request: Request,
     response: Response,
@@ -237,13 +240,13 @@ def login(
             headers={"Retry-After": str(retry_after)},
         )
 
-    user = db.scalar(select(User).where(func.lower(User.email) == email.lower()))
+    user = await db.scalar(select(User).where(func.lower(User.email) == email.lower()))
     now = _now()
 
     if user is None:
-        verify_dummy_password(payload.password)
+        await run_in_threadpool(verify_dummy_password, payload.password)
         record_audit(db, action="auth.login", outcome="unknown_email", request=request)
-        db.commit()
+        await db.commit()
         raise UnauthorizedError("Invalid email or password")
 
     if user.locked_until is not None and user.locked_until > now:
@@ -253,7 +256,7 @@ def login(
             headers={"Retry-After": str(seconds)},
         )
 
-    if not verify_password(payload.password, user.hashed_password):
+    if not await run_in_threadpool(verify_password, payload.password, user.hashed_password):
         user.failed_login_count += 1
         if user.failed_login_count >= settings.max_login_attempts:
             user.locked_until = now + timedelta(minutes=settings.login_lock_minutes)
@@ -261,19 +264,19 @@ def login(
         else:
             outcome = "bad_password"
         record_audit(db, action="auth.login", outcome=outcome, user_id=user.id, request=request)
-        db.commit()
+        await db.commit()
         raise UnauthorizedError("Invalid email or password")
 
     if not user.is_active:
         record_audit(db, action="auth.login", outcome="inactive", user_id=user.id, request=request)
-        db.commit()
+        await db.commit()
         raise UnauthorizedError("Account is disabled")
 
     if not user.is_verified:
         record_audit(
             db, action="auth.login", outcome="unverified", user_id=user.id, request=request
         )
-        db.commit()
+        await db.commit()
         raise ForbiddenError("Email address is not verified")
 
     user.failed_login_count = 0
@@ -281,13 +284,13 @@ def login(
     access_token, _ = create_access_token(str(user.id), user.role, settings)
     refresh_token = _store_refresh_token(db, user=user, settings=settings, request=request)
     record_audit(db, action="auth.login", outcome="success", user_id=user.id, request=request)
-    db.commit()
+    await db.commit()
     _set_refresh_cookie(response, refresh_token, settings)
     return _token_response(user, access_token, settings)
 
 
 @router.post("/refresh", response_model=TokenResponse, summary="Rotate a refresh token")
-def refresh(
+async def refresh(
     request: Request,
     response: Response,
     db: DbSession,
@@ -305,13 +308,13 @@ def refresh(
     except jwt.InvalidTokenError as exc:
         raise UnauthorizedError("Invalid or expired refresh token") from exc
 
-    stored = db.scalar(select(RefreshToken).where(RefreshToken.jti == claims["jti"]))
+    stored = await db.scalar(select(RefreshToken).where(RefreshToken.jti == claims["jti"]))
     if stored is None or stored.token_hash != hash_token(raw_token):
         raise UnauthorizedError("Invalid or expired refresh token")
 
     now = _now()
     if stored.revoked_at is not None:
-        db.execute(
+        await db.execute(
             update(RefreshToken)
             .where(
                 RefreshToken.family_id == stored.family_id,
@@ -327,14 +330,14 @@ def refresh(
             request=request,
             detail={"family_id": stored.family_id},
         )
-        db.commit()
+        await db.commit()
         _clear_refresh_cookie(response)
         raise UnauthorizedError("Refresh token reuse detected; all sessions were revoked")
 
     if stored.expires_at <= now:
         raise UnauthorizedError("Invalid or expired refresh token")
 
-    user = db.get(User, stored.user_id)
+    user = await db.get(User, stored.user_id)
     if user is None or not user.is_active:
         raise UnauthorizedError("User is not active")
 
@@ -354,7 +357,7 @@ def refresh(
     )
     access_token, _ = create_access_token(str(user.id), user.role, settings)
     record_audit(db, action="auth.refresh", outcome="success", user_id=user.id, request=request)
-    db.commit()
+    await db.commit()
     _set_refresh_cookie(response, new_token, settings)
     return _token_response(user, access_token, settings)
 
@@ -364,7 +367,7 @@ def refresh(
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Revoke the refresh token in the cookie",
 )
-def logout(request: Request, response: Response, db: DbSession, settings: SettingsDep) -> Response:
+async def logout(request: Request, response: Response, db: DbSession, settings: SettingsDep) -> Response:
     raw_token = request.cookies.get(REFRESH_COOKIE)
     if raw_token:
         try:
@@ -372,7 +375,7 @@ def logout(request: Request, response: Response, db: DbSession, settings: Settin
         except jwt.InvalidTokenError:
             claims = None
         if claims is not None:
-            stored = db.scalar(select(RefreshToken).where(RefreshToken.jti == claims["jti"]))
+            stored = await db.scalar(select(RefreshToken).where(RefreshToken.jti == claims["jti"]))
             if stored is not None and stored.revoked_at is None:
                 stored.revoked_at = _now()
                 record_audit(
@@ -382,7 +385,7 @@ def logout(request: Request, response: Response, db: DbSession, settings: Settin
                     user_id=stored.user_id,
                     request=request,
                 )
-                db.commit()
+                await db.commit()
 
     _clear_refresh_cookie(response)
     response.status_code = status.HTTP_204_NO_CONTENT
@@ -390,7 +393,7 @@ def logout(request: Request, response: Response, db: DbSession, settings: Settin
 
 
 @router.get("/me", response_model=MeResponse, summary="Read the current user")
-def me(current_user: CurrentUser) -> User:
+async def me(current_user: CurrentUser) -> User:
     return current_user
 
 
@@ -400,15 +403,15 @@ def me(current_user: CurrentUser) -> User:
     status_code=status.HTTP_202_ACCEPTED,
     summary="Start a password reset (never reveals whether the email exists)",
 )
-def forgot_password(
+async def forgot_password(
     payload: ForgotPasswordRequest,
     request: Request,
     db: DbSession,
     settings: SettingsDep,
 ) -> MessageResponse:
-    user = db.scalar(select(User).where(func.lower(User.email) == str(payload.email).lower()))
+    user = await db.scalar(select(User).where(func.lower(User.email) == str(payload.email).lower()))
     if user is not None and user.is_active:
-        _issue_action_token(
+        await _issue_action_token(
             db,
             user=user,
             purpose=PURPOSE_RESET_PASSWORD,
@@ -416,7 +419,7 @@ def forgot_password(
             settings=settings,
         )
         record_audit(db, action="password.forgot", outcome="sent", user_id=user.id, request=request)
-        db.commit()
+        await db.commit()
 
     return MessageResponse(message="If the account exists, a reset link has been sent.")
 
@@ -426,11 +429,11 @@ def forgot_password(
     response_model=MessageResponse,
     summary="Consume a reset token and revoke existing sessions",
 )
-def reset_password(
+async def reset_password(
     payload: ResetPasswordRequest, request: Request, db: DbSession
 ) -> MessageResponse:
     now = _now()
-    token = db.scalar(
+    token = await db.scalar(
         select(ActionToken).where(ActionToken.token_hash == hash_token(payload.token))
     )
     if (
@@ -441,19 +444,19 @@ def reset_password(
     ):
         raise BadRequestError("Invalid or expired reset token")
 
-    user = db.get(User, token.user_id)
+    user = await db.get(User, token.user_id)
     if user is None:
         raise BadRequestError("Invalid or expired reset token")
 
-    user.hashed_password = hash_password(payload.new_password)
+    user.hashed_password = await run_in_threadpool(hash_password, payload.new_password)
     user.failed_login_count = 0
     user.locked_until = None
     token.used_at = now
-    db.execute(
+    await db.execute(
         update(RefreshToken)
         .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
         .values(revoked_at=now)
     )
     record_audit(db, action="password.reset", outcome="success", user_id=user.id, request=request)
-    db.commit()
+    await db.commit()
     return MessageResponse(message="Password updated. Sign in with the new password.")

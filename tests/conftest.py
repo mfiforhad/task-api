@@ -1,9 +1,11 @@
-from collections.abc import Generator
+from collections.abc import AsyncGenerator, Generator
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
 
 from app.api.deps import get_db
 from app.core.config import get_settings
@@ -15,8 +17,11 @@ from app.models import User
 
 settings = get_settings()
 test_engine = create_engine(settings.test_database_url)
-TestingSessionLocal = sessionmaker(
-    bind=test_engine,
+sync_session_factory = sessionmaker(bind=test_engine, autoflush=False, expire_on_commit=False)
+
+test_async_engine = create_async_engine(settings.test_async_database_url, poolclass=NullPool)
+TestingSessionLocal = async_sessionmaker(
+    bind=test_async_engine,
     autoflush=False,
     expire_on_commit=False,
 )
@@ -48,21 +53,16 @@ def clean_tables() -> Generator[None, None, None]:
     login_limiter.reset()
 
 
-@pytest.fixture
-def db_session() -> Generator[Session, None, None]:
-    with TestingSessionLocal() as session:
-        yield session
-
-
-def _install_db_override(session: Session) -> None:
-    def override_get_db() -> Generator[Session, None, None]:
-        yield session
+def _install_db_override() -> None:
+    async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
+        async with TestingSessionLocal() as session:
+            yield session
 
     app.dependency_overrides[get_db] = override_get_db
 
 
 @pytest.fixture
-def client(db_session: Session) -> Generator[TestClient, None, None]:
+def client() -> Generator[TestClient, None, None]:
     """`client` is an authenticated administrator.
 
     Chapter 08 changed task access to require a token. Existing chapter 06/07
@@ -78,10 +78,11 @@ def client(db_session: Session) -> Generator[TestClient, None, None]:
         is_verified=True,
         is_active=True,
     )
-    db_session.add(admin)
-    db_session.commit()
+    with sync_session_factory() as seed:
+        seed.add(admin)
+        seed.commit()
 
-    _install_db_override(db_session)
+    _install_db_override()
     with TestClient(app) as test_client:
         app.state.session_factory = TestingSessionLocal
         login = test_client.post(

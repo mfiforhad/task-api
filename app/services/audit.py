@@ -1,13 +1,13 @@
 from typing import Any
 
 from fastapi import Request
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import AuditLog
 
 
 def record_audit(
-    db: Session,
+    db: AsyncSession,
     *,
     action: str,
     outcome: str,
