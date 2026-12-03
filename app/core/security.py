@@ -7,10 +7,12 @@ import jwt
 from jwt import InvalidTokenError
 from pwdlib import PasswordHash
 from pwdlib.exceptions import PwdlibError
+from pwdlib.hashers.bcrypt import BcryptHasher
 
 from app.core.config import Settings
 
 password_hash = PasswordHash.recommended()
+bcrypt_hash = PasswordHash([BcryptHasher()])
 
 DUMMY_HASH = password_hash.hash("dummy-password-for-timing-equalisation")
 
@@ -32,6 +34,20 @@ def verify_password(password: str, hashed_password: str) -> bool:
 def verify_dummy_password(password: str) -> None:
     """Spend similar work when the account does not exist, to blunt timing leaks."""
     password_hash.verify(password, DUMMY_HASH)
+
+
+def verify_and_upgrade(password: str, stored: str) -> tuple[bool, str | None]:
+    """Return (valid, replacement_hash), upgrading legacy bcrypt on success."""
+    verifier = bcrypt_hash if stored.startswith("$2") else password_hash
+    try:
+        valid, updated = verifier.verify_and_update(password, stored)
+    except (PwdlibError, ValueError):
+        return False, None
+    if not valid:
+        return False, None
+    if stored.startswith("$2"):
+        return True, password_hash.hash(password)
+    return True, updated
 
 
 def _claims(
