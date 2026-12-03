@@ -8,7 +8,7 @@ from app.api.errors import install_error_handlers
 from app.api.v1.router import router as v1_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
-from app.core.middleware import RequestContextMiddleware
+from app.core.middleware import RequestContextMiddleware, SecurityHeadersMiddleware
 from app.db.session import build_engine, build_session_factory
 
 
@@ -27,11 +27,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title=settings.app_name,
-        version="1.1.0",
+        version="1.2.0",
         description=(
             "A professional Task API: validated settings, structured logs, "
             "RFC 9457 problem details, cursor pagination, idempotency keys, "
-            "and long-running jobs."
+            "long-running jobs, and authentication."
         ),
         lifespan=lifespan,
         docs_url="/docs" if settings.docs_enabled else None,
@@ -40,7 +40,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_tags=[
             {"name": "meta", "description": "Service metadata."},
             {"name": "health", "description": "Health and readiness checks."},
-            {"name": "users", "description": "User registration and lookup."},
+            {"name": "auth", "description": "Registration, login, refresh rotation, and password reset."},
+            {"name": "users", "description": "Admin-only user lookup."},
             {"name": "tasks", "description": "Task CRUD, cursor pagination, export, and import."},
             {"name": "jobs", "description": "Long-running job status."},
         ],
@@ -55,6 +56,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             allow_headers=["*"],
         )
 
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(RequestContextMiddleware)
     install_error_handlers(app)
     app.include_router(v1_router, prefix=settings.api_v1_prefix)
@@ -63,14 +65,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def root() -> dict[str, str]:
         return {
             "name": settings.app_name,
-            "version": "1.1.0",
+            "version": "1.2.0",
             "docs": "/docs" if settings.docs_enabled else "disabled",
             "api": settings.api_v1_prefix,
         }
 
     @app.get("/version", tags=["meta"], summary="Service version")
     def version() -> dict[str, str]:
-        return {"version": "1.1.0"}
+        return {"version": "1.2.0"}
 
     return app
 

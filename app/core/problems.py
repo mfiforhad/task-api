@@ -18,6 +18,7 @@ def problem_response(
     code: str,
     type_uri: str | None = None,
     extensions: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     body: dict[str, Any] = {
         "type": type_uri or f"{PROBLEM_BASE}{code}",
@@ -34,4 +35,5 @@ def problem_response(
         status_code=status_code,
         content=body,
         media_type=PROBLEM_CONTENT_TYPE,
+        headers=headers,
     )

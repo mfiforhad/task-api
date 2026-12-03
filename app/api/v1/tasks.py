@@ -10,15 +10,18 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, Header, Query, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.api.deps import DbSession, PaginationDep, SettingsDep, TaskDep
+from app.api.deps import CurrentUser, DbSession, PaginationDep, SettingsDep, TaskDep
 from app.core.exceptions import (
     BadRequestError,
+    ForbiddenError,
     IdempotencyConflictError,
     NotFoundError,
     PayloadTooLargeError,
 )
+from app.core.rbac import is_admin
 from app.models import IdempotencyRecord, Job, Task, User
 from app.schemas.common import CursorPage, Page
 from app.schemas.job import JobAccepted, TaskImport
@@ -38,6 +41,15 @@ SORT_COLUMNS = {
     "updated_at": Task.updated_at,
     "title": Task.title,
 }
+
+
+def _effective_owner(current_user: User, owner_id: UUID | None) -> UUID | None:
+    """Admins may act on any owner; members are pinned to themselves."""
+    if is_admin(current_user.role):
+        return owner_id
+    if owner_id is not None and owner_id != current_user.id:
+        raise ForbiddenError("You may only access your own tasks")
+    return current_user.id
 
 
 def _conditions(
@@ -122,11 +134,15 @@ def create_task(
     payload: TaskCreate,
     db: DbSession,
     settings: SettingsDep,
+    current_user: CurrentUser,
     idempotency_key: Annotated[
         str | None,
         Header(alias="Idempotency-Key", min_length=8, max_length=255),
     ] = None,
 ) -> Task | JSONResponse:
+    owner_id = _effective_owner(current_user, payload.owner_id)
+    assert owner_id is not None
+
     now = datetime.now(UTC)
     request_hash = _request_hash(payload)
 
@@ -147,11 +163,11 @@ def create_task(
                     headers={"Idempotent-Replayed": "true"},
                 )
 
-    if db.get(User, payload.owner_id) is None:
+    if db.get(User, owner_id) is None:
         raise NotFoundError("Owner not found")
 
     task = Task(
-        owner_id=payload.owner_id,
+        owner_id=owner_id,
         title=payload.title,
         description=payload.description,
         status=payload.status,
@@ -170,7 +186,28 @@ def create_task(
             )
         )
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Two concurrent requests can both pass the read above and race to insert
+        # the same primary key. The loser rolls back its task and replays the
+        # winner's stored response instead of leaking a 500.
+        db.rollback()
+        if idempotency_key is None:
+            raise
+        record = db.get(IdempotencyRecord, idempotency_key)
+        if record is None:
+            raise
+        if record.request_hash != request_hash:
+            raise IdempotencyConflictError(
+                "This Idempotency-Key was already used with a different request body"
+            ) from None
+        return JSONResponse(
+            status_code=record.status_code,
+            content=record.response_body,
+            headers={"Idempotent-Replayed": "true"},
+        )
+
     db.refresh(task)
     return task
 
@@ -179,6 +216,7 @@ def create_task(
 def list_tasks(
     pagination: PaginationDep,
     db: DbSession,
+    current_user: CurrentUser,
     owner_id: Annotated[UUID | None, Query(description="Filter by owner")] = None,
     status_filter: Annotated[
         TaskStatus | None, Query(alias="status", description="Filter by status")
@@ -192,7 +230,7 @@ def list_tasks(
 ) -> Page[TaskRead]:
     return _offset_page(
         db,
-        _conditions(owner_id, status_filter, q),
+        _conditions(_effective_owner(current_user, owner_id), status_filter, q),
         pagination.limit,
         pagination.offset,
         sort,
@@ -202,6 +240,7 @@ def list_tasks(
 @router.get("/cursor", response_model=CursorPage[TaskRead], summary="List tasks with a cursor")
 def list_tasks_cursor(
     db: DbSession,
+    current_user: CurrentUser,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     cursor: Annotated[str | None, Query(description="Opaque cursor from next_cursor")] = None,
     owner_id: Annotated[UUID | None, Query(description="Filter by owner")] = None,
@@ -212,7 +251,7 @@ def list_tasks_cursor(
         str | None, Query(max_length=100, description="Search title and description")
     ] = None,
 ) -> CursorPage[TaskRead]:
-    conditions = _conditions(owner_id, status_filter, q)
+    conditions = _conditions(_effective_owner(current_user, owner_id), status_filter, q)
     if cursor:
         created_at, task_id = _decode_cursor(cursor)
         conditions.append(
@@ -241,12 +280,13 @@ def list_tasks_cursor(
 @router.get("/export.csv", summary="Stream tasks as CSV")
 def export_tasks(
     request: Request,
+    current_user: CurrentUser,
     owner_id: Annotated[UUID | None, Query(description="Filter by owner")] = None,
     status_filter: Annotated[
         TaskStatus | None, Query(alias="status", description="Filter by status")
     ] = None,
 ) -> StreamingResponse:
-    conditions = _conditions(owner_id, status_filter, None)
+    conditions = _conditions(_effective_owner(current_user, owner_id), status_filter, None)
     session_factory = request.app.state.session_factory
 
     def rows():
@@ -286,6 +326,7 @@ def legacy_list_tasks(
     pagination: PaginationDep,
     db: DbSession,
     response: Response,
+    current_user: CurrentUser,
     owner_id: Annotated[UUID | None, Query(description="Filter by owner")] = None,
     status_filter: Annotated[
         TaskStatus | None, Query(alias="status", description="Filter by status")
@@ -296,7 +337,7 @@ def legacy_list_tasks(
     response.headers["Link"] = '</api/v1/tasks>; rel="successor-version"'
     return _offset_page(
         db,
-        _conditions(owner_id, status_filter, None),
+        _conditions(_effective_owner(current_user, owner_id), status_filter, None),
         pagination.limit,
         pagination.offset,
         "created_at",
@@ -313,15 +354,18 @@ def bulk_create_tasks(
     payload: BulkTaskCreate,
     db: DbSession,
     settings: SettingsDep,
+    current_user: CurrentUser,
 ) -> list[Task]:
     if len(payload.tasks) > settings.max_bulk_tasks:
         raise PayloadTooLargeError(f"At most {settings.max_bulk_tasks} tasks per request")
-    if db.get(User, payload.owner_id) is None:
+    owner_id = _effective_owner(current_user, payload.owner_id)
+    assert owner_id is not None
+    if db.get(User, owner_id) is None:
         raise NotFoundError("Owner not found")
 
     tasks = [
         Task(
-            owner_id=payload.owner_id,
+            owner_id=owner_id,
             title=item.title,
             description=item.description,
             status=item.status,
@@ -347,14 +391,17 @@ def import_tasks(
     request: Request,
     db: DbSession,
     settings: SettingsDep,
+    current_user: CurrentUser,
 ) -> JobAccepted:
     if len(payload.titles) > settings.max_bulk_tasks:
         raise PayloadTooLargeError(f"At most {settings.max_bulk_tasks} titles per import")
-    if db.get(User, payload.owner_id) is None:
+    owner_id = _effective_owner(current_user, payload.owner_id)
+    assert owner_id is not None
+    if db.get(User, owner_id) is None:
         raise NotFoundError("Owner not found")
 
     job = Job(
-        owner_id=payload.owner_id,
+        owner_id=owner_id,
         kind="task_import",
         status="queued",
         total=len(payload.titles),
@@ -366,7 +413,7 @@ def import_tasks(
     background_tasks.add_task(
         run_import_job,
         job.id,
-        payload.owner_id,
+        owner_id,
         payload.titles,
         request.app.state.session_factory,
         settings.job_step_delay_seconds,

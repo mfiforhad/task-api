@@ -7,8 +7,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.deps import get_db
 from app.core.config import get_settings
+from app.core.rate_limit import login_limiter
+from app.core.security import hash_password
 from app.db.base import Base
 from app.main import app
+from app.models import User
 
 settings = get_settings()
 test_engine = create_engine(settings.test_database_url)
@@ -17,6 +20,9 @@ TestingSessionLocal = sessionmaker(
     autoflush=False,
     expire_on_commit=False,
 )
+
+TEST_PASSWORD = "correct-horse-battery-1"
+ADMIN_EMAIL = "admin@example.com"
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -29,14 +35,17 @@ def create_schema() -> Generator[None, None, None]:
 
 @pytest.fixture(autouse=True)
 def clean_tables() -> Generator[None, None, None]:
+    login_limiter.reset()
     yield
     with test_engine.begin() as connection:
         connection.execute(
             text(
-                "TRUNCATE jobs, idempotency_records, comments, tasks, users "
+                "TRUNCATE audit_logs, refresh_tokens, action_tokens, jobs, "
+                "idempotency_records, comments, tasks, users "
                 "RESTART IDENTITY CASCADE"
             )
         )
+    login_limiter.reset()
 
 
 @pytest.fixture
@@ -45,14 +54,42 @@ def db_session() -> Generator[Session, None, None]:
         yield session
 
 
-@pytest.fixture
-def client(db_session: Session) -> Generator[TestClient, None, None]:
+def _install_db_override(session: Session) -> None:
     def override_get_db() -> Generator[Session, None, None]:
-        yield db_session
+        yield session
 
     app.dependency_overrides[get_db] = override_get_db
+
+
+@pytest.fixture
+def client(db_session: Session) -> Generator[TestClient, None, None]:
+    """`client` is an authenticated administrator.
+
+    Chapter 08 changed task access to require a token. Existing chapter 06/07
+    tests keep working because an administrator may act on any owner. New auth
+    tests replace the Authorization header with a member token.
+    """
+    admin = User(
+        email=ADMIN_EMAIL,
+        hashed_password=hash_password(TEST_PASSWORD),
+        display_name="Admin",
+        full_name="Test Administrator",
+        role="admin",
+        is_verified=True,
+        is_active=True,
+    )
+    db_session.add(admin)
+    db_session.commit()
+
+    _install_db_override(db_session)
     with TestClient(app) as test_client:
         app.state.session_factory = TestingSessionLocal
+        login = test_client.post(
+            "/api/v1/auth/login",
+            json={"email": ADMIN_EMAIL, "password": TEST_PASSWORD},
+        )
+        assert login.status_code == 200, login.text
+        test_client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
         yield test_client
     app.dependency_overrides.clear()
 
@@ -60,12 +97,12 @@ def client(db_session: Session) -> Generator[TestClient, None, None]:
 @pytest.fixture
 def user(client: TestClient) -> dict:
     response = client.post(
-        "/api/v1/users",
+        "/api/v1/auth/register",
         json={
             "email": "alice@example.com",
             "display_name": "Alice",
             "full_name": "Alice Johnson",
-            "password": "correct-horse-battery",
+            "password": TEST_PASSWORD,
         },
     )
     assert response.status_code == 201, response.text

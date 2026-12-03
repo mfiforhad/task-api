@@ -31,6 +31,21 @@ class Settings(BaseSettings):
     job_step_delay_seconds: float = 0.05
     max_bulk_tasks: int = 100
 
+    jwt_issuer: str = "task-api"
+    jwt_audience: str = "task-api-users"
+    access_token_minutes: int = 15
+    refresh_token_days: int = 7
+    email_token_minutes: int = 60
+    password_reset_minutes: int = 30
+    max_login_attempts: int = 5
+    login_lock_minutes: int = 15
+    login_rate_limit_per_minute: int = 10
+    secure_cookies: bool = False
+    smtp_host: str | None = None
+    smtp_port: int = 1025
+    smtp_from: str = "no-reply@taskapi.local"
+    email_links_base_url: str = "http://localhost:8000"
+
     @field_validator("log_level")
     @classmethod
     def normalize_log_level(cls, value: str) -> str:
@@ -47,6 +62,8 @@ class Settings(BaseSettings):
                 raise ValueError("SECRET_KEY must be set to a non-default value in production")
             if self.debug:
                 raise ValueError("DEBUG must be false in production")
+            if not self.secure_cookies:
+                raise ValueError("SECURE_COOKIES must be true in production")
         return self
 
 

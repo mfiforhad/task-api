@@ -25,6 +25,8 @@ class UserCreate(UserBase):
 class UserRead(UserBase):
     id: UUID
     is_active: bool
+    role: str
+    is_verified: bool
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)

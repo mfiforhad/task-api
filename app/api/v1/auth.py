@@ -1,0 +1,459 @@
+from datetime import UTC, datetime, timedelta
+
+import jwt
+from fastapi import APIRouter, Request, Response, status
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.api.deps import CurrentUser, DbSession, SettingsDep
+from app.core.config import Settings
+from app.core.email import send_email
+from app.core.exceptions import (
+    BadRequestError,
+    ConflictError,
+    ForbiddenError,
+    LockedError,
+    TooManyRequestsError,
+    UnauthorizedError,
+)
+from app.core.rate_limit import login_limiter
+from app.core.security import (
+    REFRESH_TOKEN,
+    create_access_token,
+    create_refresh_token,
+    decode_token,
+    hash_password,
+    hash_token,
+    new_opaque_token,
+    verify_dummy_password,
+    verify_password,
+)
+from app.models import ActionToken, RefreshToken, User
+from app.models.token import PURPOSE_RESET_PASSWORD, PURPOSE_VERIFY_EMAIL
+from app.schemas.auth import (
+    ForgotPasswordRequest,
+    LoginRequest,
+    MeResponse,
+    MessageResponse,
+    RefreshRequest,
+    RegisterRequest,
+    ResetPasswordRequest,
+    TokenResponse,
+    VerifyEmailRequest,
+)
+from app.schemas.user import UserRead
+from app.services.audit import record_audit
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+REFRESH_COOKIE = "refresh_token"
+REFRESH_COOKIE_PATH = "/api/v1/auth"
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _set_refresh_cookie(response: Response, token: str, settings: Settings) -> None:
+    response.set_cookie(
+        REFRESH_COOKIE,
+        token,
+        max_age=settings.refresh_token_days * 86_400,
+        httponly=True,
+        secure=settings.secure_cookies,
+        samesite="strict",
+        path=REFRESH_COOKIE_PATH,
+    )
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    response.delete_cookie(REFRESH_COOKIE, path=REFRESH_COOKIE_PATH)
+
+
+def _store_refresh_token(
+    db: Session,
+    *,
+    user: User,
+    settings: Settings,
+    request: Request,
+    family_id: str | None = None,
+) -> str:
+    token, jti, expires_at = create_refresh_token(str(user.id), settings)
+    db.add(
+        RefreshToken(
+            user_id=user.id,
+            jti=jti,
+            token_hash=hash_token(token),
+            family_id=family_id or jti,
+            expires_at=expires_at,
+            ip=request.client.host if request.client else None,
+            user_agent=(request.headers.get("user-agent") or "")[:255] or None,
+        )
+    )
+    return token
+
+
+def _token_response(user: User, access_token: str, settings: Settings) -> TokenResponse:
+    return TokenResponse(
+        access_token=access_token,
+        expires_in=settings.access_token_minutes * 60,
+        email_verified=user.is_verified,
+    )
+
+
+def _send_action_link(settings: Settings, user: User, purpose: str, raw_token: str) -> None:
+    if purpose == PURPOSE_VERIFY_EMAIL:
+        path = "verify-email"
+        subject = "Verify your Task API email"
+        action = "Verify"
+    else:
+        path = "reset-password"
+        subject = "Reset your Task API password"
+        action = "Reset"
+
+    link = f"{settings.email_links_base_url}/{path}?token={raw_token}"
+    body = (
+        f"Hi {user.display_name},\n\n"
+        f"{action} your account by opening this link:\n{link}\n\n"
+        "If you did not request this, you can ignore the message.\n"
+    )
+    send_email(settings, user.email, subject, body)
+
+
+def _issue_action_token(
+    db: Session,
+    *,
+    user: User,
+    purpose: str,
+    ttl_minutes: int,
+    settings: Settings,
+) -> str:
+    raw, token_hash = new_opaque_token()
+    db.add(
+        ActionToken(
+            user_id=user.id,
+            purpose=purpose,
+            token_hash=token_hash,
+            expires_at=_now() + timedelta(minutes=ttl_minutes),
+        )
+    )
+    _send_action_link(settings, user, purpose, raw)
+    return raw
+
+
+@router.post(
+    "/register",
+    response_model=UserRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register an unverified account",
+)
+def register(
+    payload: RegisterRequest, request: Request, db: DbSession, settings: SettingsDep
+) -> User:
+    email = str(payload.email)
+    existing = db.scalar(select(User).where(func.lower(User.email) == email.lower()))
+    if existing is not None:
+        raise ConflictError("A user with this email already exists")
+
+    user = User(
+        email=email,
+        hashed_password=hash_password(payload.password),
+        display_name=payload.display_name,
+        full_name=payload.full_name,
+        role="member",
+        is_verified=False,
+        is_active=True,
+    )
+    db.add(user)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise ConflictError("A user with this email already exists") from None
+
+    _issue_action_token(
+        db,
+        user=user,
+        purpose=PURPOSE_VERIFY_EMAIL,
+        ttl_minutes=settings.email_token_minutes,
+        settings=settings,
+    )
+    record_audit(db, action="user.register", outcome="success", user_id=user.id, request=request)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@router.post(
+    "/verify-email",
+    response_model=MessageResponse,
+    summary="Consume an email verification token",
+)
+def verify_email(
+    payload: VerifyEmailRequest, request: Request, db: DbSession
+) -> MessageResponse:
+    now = _now()
+    token = db.scalar(
+        select(ActionToken).where(ActionToken.token_hash == hash_token(payload.token))
+    )
+    if (
+        token is None
+        or token.purpose != PURPOSE_VERIFY_EMAIL
+        or token.used_at is not None
+        or token.expires_at <= now
+    ):
+        raise BadRequestError("Invalid or expired verification token")
+
+    user = db.get(User, token.user_id)
+    if user is None:
+        raise BadRequestError("Invalid or expired verification token")
+
+    user.is_verified = True
+    token.used_at = now
+    record_audit(db, action="email.verify", outcome="success", user_id=user.id, request=request)
+    db.commit()
+    return MessageResponse(message="Email verified. You can sign in now.")
+
+
+@router.post("/login", response_model=TokenResponse, summary="Exchange credentials for tokens")
+def login(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    settings: SettingsDep,
+) -> TokenResponse:
+    email = str(payload.email)
+    ip = request.client.host if request.client else "unknown"
+    retry_after = login_limiter.hit(
+        f"login:{ip}:{email.lower()}",
+        settings.login_rate_limit_per_minute,
+        window_seconds=60,
+    )
+    if retry_after is not None:
+        raise TooManyRequestsError(
+            "Too many login attempts. Try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    user = db.scalar(select(User).where(func.lower(User.email) == email.lower()))
+    now = _now()
+
+    if user is None:
+        verify_dummy_password(payload.password)
+        record_audit(db, action="auth.login", outcome="unknown_email", request=request)
+        db.commit()
+        raise UnauthorizedError("Invalid email or password")
+
+    if user.locked_until is not None and user.locked_until > now:
+        seconds = int((user.locked_until - now).total_seconds()) + 1
+        raise LockedError(
+            "Account is temporarily locked after repeated failures.",
+            headers={"Retry-After": str(seconds)},
+        )
+
+    if not verify_password(payload.password, user.hashed_password):
+        user.failed_login_count += 1
+        if user.failed_login_count >= settings.max_login_attempts:
+            user.locked_until = now + timedelta(minutes=settings.login_lock_minutes)
+            outcome = "locked"
+        else:
+            outcome = "bad_password"
+        record_audit(db, action="auth.login", outcome=outcome, user_id=user.id, request=request)
+        db.commit()
+        raise UnauthorizedError("Invalid email or password")
+
+    if not user.is_active:
+        record_audit(db, action="auth.login", outcome="inactive", user_id=user.id, request=request)
+        db.commit()
+        raise UnauthorizedError("Account is disabled")
+
+    if not user.is_verified:
+        record_audit(
+            db, action="auth.login", outcome="unverified", user_id=user.id, request=request
+        )
+        db.commit()
+        raise ForbiddenError("Email address is not verified")
+
+    user.failed_login_count = 0
+    user.locked_until = None
+    access_token, _ = create_access_token(str(user.id), user.role, settings)
+    refresh_token = _store_refresh_token(db, user=user, settings=settings, request=request)
+    record_audit(db, action="auth.login", outcome="success", user_id=user.id, request=request)
+    db.commit()
+    _set_refresh_cookie(response, refresh_token, settings)
+    return _token_response(user, access_token, settings)
+
+
+@router.post("/refresh", response_model=TokenResponse, summary="Rotate a refresh token")
+def refresh(
+    request: Request,
+    response: Response,
+    db: DbSession,
+    settings: SettingsDep,
+    payload: RefreshRequest | None = None,
+) -> TokenResponse:
+    raw_token = (payload.refresh_token if payload else None) or request.cookies.get(
+        REFRESH_COOKIE
+    )
+    if not raw_token:
+        raise UnauthorizedError("Missing refresh token")
+
+    try:
+        claims = decode_token(raw_token, settings, REFRESH_TOKEN)
+    except jwt.InvalidTokenError as exc:
+        raise UnauthorizedError("Invalid or expired refresh token") from exc
+
+    stored = db.scalar(select(RefreshToken).where(RefreshToken.jti == claims["jti"]))
+    if stored is None or stored.token_hash != hash_token(raw_token):
+        raise UnauthorizedError("Invalid or expired refresh token")
+
+    now = _now()
+    if stored.revoked_at is not None:
+        db.execute(
+            update(RefreshToken)
+            .where(
+                RefreshToken.family_id == stored.family_id,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .values(revoked_at=now)
+        )
+        record_audit(
+            db,
+            action="auth.refresh_reuse",
+            outcome="blocked",
+            user_id=stored.user_id,
+            request=request,
+            detail={"family_id": stored.family_id},
+        )
+        db.commit()
+        _clear_refresh_cookie(response)
+        raise UnauthorizedError("Refresh token reuse detected; all sessions were revoked")
+
+    if stored.expires_at <= now:
+        raise UnauthorizedError("Invalid or expired refresh token")
+
+    user = db.get(User, stored.user_id)
+    if user is None or not user.is_active:
+        raise UnauthorizedError("User is not active")
+
+    new_token, new_jti, _ = create_refresh_token(str(user.id), settings)
+    stored.revoked_at = now
+    stored.replaced_by_jti = new_jti
+    db.add(
+        RefreshToken(
+            user_id=user.id,
+            jti=new_jti,
+            token_hash=hash_token(new_token),
+            family_id=stored.family_id,
+            expires_at=now + timedelta(days=settings.refresh_token_days),
+            ip=request.client.host if request.client else None,
+            user_agent=(request.headers.get("user-agent") or "")[:255] or None,
+        )
+    )
+    access_token, _ = create_access_token(str(user.id), user.role, settings)
+    record_audit(db, action="auth.refresh", outcome="success", user_id=user.id, request=request)
+    db.commit()
+    _set_refresh_cookie(response, new_token, settings)
+    return _token_response(user, access_token, settings)
+
+
+@router.post(
+    "/logout",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Revoke the refresh token in the cookie",
+)
+def logout(request: Request, response: Response, db: DbSession, settings: SettingsDep) -> Response:
+    raw_token = request.cookies.get(REFRESH_COOKIE)
+    if raw_token:
+        try:
+            claims = decode_token(raw_token, settings, REFRESH_TOKEN)
+        except jwt.InvalidTokenError:
+            claims = None
+        if claims is not None:
+            stored = db.scalar(select(RefreshToken).where(RefreshToken.jti == claims["jti"]))
+            if stored is not None and stored.revoked_at is None:
+                stored.revoked_at = _now()
+                record_audit(
+                    db,
+                    action="auth.logout",
+                    outcome="success",
+                    user_id=stored.user_id,
+                    request=request,
+                )
+                db.commit()
+
+    _clear_refresh_cookie(response)
+    response.status_code = status.HTTP_204_NO_CONTENT
+    return response
+
+
+@router.get("/me", response_model=MeResponse, summary="Read the current user")
+def me(current_user: CurrentUser) -> User:
+    return current_user
+
+
+@router.post(
+    "/forgot-password",
+    response_model=MessageResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Start a password reset (never reveals whether the email exists)",
+)
+def forgot_password(
+    payload: ForgotPasswordRequest,
+    request: Request,
+    db: DbSession,
+    settings: SettingsDep,
+) -> MessageResponse:
+    user = db.scalar(select(User).where(func.lower(User.email) == str(payload.email).lower()))
+    if user is not None and user.is_active:
+        _issue_action_token(
+            db,
+            user=user,
+            purpose=PURPOSE_RESET_PASSWORD,
+            ttl_minutes=settings.password_reset_minutes,
+            settings=settings,
+        )
+        record_audit(db, action="password.forgot", outcome="sent", user_id=user.id, request=request)
+        db.commit()
+
+    return MessageResponse(message="If the account exists, a reset link has been sent.")
+
+
+@router.post(
+    "/reset-password",
+    response_model=MessageResponse,
+    summary="Consume a reset token and revoke existing sessions",
+)
+def reset_password(
+    payload: ResetPasswordRequest, request: Request, db: DbSession
+) -> MessageResponse:
+    now = _now()
+    token = db.scalar(
+        select(ActionToken).where(ActionToken.token_hash == hash_token(payload.token))
+    )
+    if (
+        token is None
+        or token.purpose != PURPOSE_RESET_PASSWORD
+        or token.used_at is not None
+        or token.expires_at <= now
+    ):
+        raise BadRequestError("Invalid or expired reset token")
+
+    user = db.get(User, token.user_id)
+    if user is None:
+        raise BadRequestError("Invalid or expired reset token")
+
+    user.hashed_password = hash_password(payload.new_password)
+    user.failed_login_count = 0
+    user.locked_until = None
+    token.used_at = now
+    db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    record_audit(db, action="password.reset", outcome="success", user_id=user.id, request=request)
+    db.commit()
+    return MessageResponse(message="Password updated. Sign in with the new password.")

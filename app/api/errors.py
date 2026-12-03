@@ -21,6 +21,7 @@ async def app_error_handler(request: Request, exc: Exception) -> JSONResponse:
         detail=exc.detail,
         code=exc.code,
         extensions=exc.extensions,
+        headers=exc.headers,
     )
 
 
