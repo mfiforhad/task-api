@@ -414,7 +414,6 @@ async def bulk_create_tasks(
 )
 async def import_tasks(
     payload: TaskImport,
-    request: Request,
     db: DbSession,
     settings: SettingsDep,
     current_user: CurrentUser,
@@ -435,7 +434,6 @@ async def import_tasks(
         total=len(payload.titles),
         max_attempts=settings.job_max_attempts,
     )
-    await _invalidate_stats(request, owner_id)
     return JobAccepted(
         job_id=job.id,
         status="queued",

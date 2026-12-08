@@ -2,7 +2,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -82,10 +82,35 @@ async def recover_stale_jobs(db: AsyncSession, stale_after_seconds: int) -> int:
     return cast(CursorResult, result).rowcount or 0
 
 
-async def claim_outbox(db: AsyncSession) -> OutboxEvent | None:
+async def recover_stale_outbox(db: AsyncSession, stale_after_seconds: int) -> int:
+    cutoff = now() - timedelta(seconds=stale_after_seconds)
+    result = await db.execute(
+        update(OutboxEvent)
+        .where(
+            OutboxEvent.processed_at.is_(None),
+            OutboxEvent.dead_at.is_(None),
+            OutboxEvent.locked_at.is_not(None),
+            OutboxEvent.locked_at < cutoff,
+        )
+        .values(locked_at=None, locked_by=None)
+    )
+    await db.commit()
+    return cast(CursorResult, result).rowcount or 0
+
+
+async def claim_outbox(
+    db: AsyncSession, worker_id: str, stale_after_seconds: int
+) -> OutboxEvent | None:
+    claimed_at = now()
+    cutoff = claimed_at - timedelta(seconds=stale_after_seconds)
     stmt = (
         select(OutboxEvent)
-        .where(OutboxEvent.processed_at.is_(None), OutboxEvent.available_at <= func.now())
+        .where(
+            OutboxEvent.processed_at.is_(None),
+            OutboxEvent.dead_at.is_(None),
+            OutboxEvent.available_at <= func.now(),
+            or_(OutboxEvent.locked_at.is_(None), OutboxEvent.locked_at < cutoff),
+        )
         .order_by(OutboxEvent.available_at, OutboxEvent.created_at)
         .with_for_update(skip_locked=True)
         .limit(1)
@@ -93,6 +118,8 @@ async def claim_outbox(db: AsyncSession) -> OutboxEvent | None:
     event = (await db.execute(stmt)).scalar_one_or_none()
     if event is None:
         return None
+    event.locked_at = claimed_at
+    event.locked_by = worker_id
     event.attempts += 1
     await db.commit()
     await db.refresh(event)

@@ -5,8 +5,10 @@ import os
 import socket
 from datetime import timedelta
 
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.cache import Cache
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.db.session import build_engine, build_session_factory
@@ -18,9 +20,16 @@ from app.services.queue import (
     claim_outbox,
     now,
     recover_stale_jobs,
+    recover_stale_outbox,
 )
 
 logger = logging.getLogger("app.worker")
+
+
+def _build_cache(settings: Settings) -> Cache | None:
+    if not settings.cache_enabled:
+        return None
+    return Cache(Redis.from_url(settings.redis_url, decode_responses=True))
 
 
 async def complete_job(db: AsyncSession, job_id, result: dict) -> None:
@@ -88,6 +97,8 @@ async def complete_outbox(db: AsyncSession, event_id) -> None:
     if event is None:
         return
     event.processed_at = now()
+    event.locked_at = None
+    event.locked_by = None
     event.last_error = None
     await db.commit()
 
@@ -97,8 +108,11 @@ async def fail_outbox(db: AsyncSession, event_id, exc: Exception, settings: Sett
     if event is None:
         return
     event.last_error = str(exc)[:2000]
+    event.locked_at = None
+    event.locked_by = None
     if event.attempts >= event.max_attempts:
-        logger.error("outbox event is dead", extra={"event_id": str(event.id)})
+        event.dead_at = now()
+        logger.error("outbox event moved to dead letter", extra={"event_id": str(event.id)})
     else:
         delay = backoff_seconds(settings.job_retry_backoff_seconds, event.attempts)
         event.available_at = now() + timedelta(seconds=delay)
@@ -107,7 +121,10 @@ async def fail_outbox(db: AsyncSession, event_id, exc: Exception, settings: Sett
 
 
 async def run_one_job(
-    session_factory: async_sessionmaker[AsyncSession], settings: Settings, worker_id: str
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    worker_id: str,
+    cache: Cache | None = None,
 ) -> bool:
     async with session_factory() as db:
         job = await claim_job(db, worker_id)
@@ -120,7 +137,7 @@ async def run_one_job(
             claimed = await db.get(Job, job_id)
             if claimed is None:
                 return False
-            result = await execute_job(claimed.kind)(claimed, db, settings)
+            result = await execute_job(claimed.kind)(claimed, db, settings, cache)
         async with session_factory() as db:
             await complete_job(db, job_id, result)
     except Exception as exc:  # noqa: BLE001 - the queue owns the failure policy
@@ -130,10 +147,12 @@ async def run_one_job(
 
 
 async def run_one_outbox(
-    session_factory: async_sessionmaker[AsyncSession], settings: Settings
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    worker_id: str,
 ) -> bool:
     async with session_factory() as db:
-        event = await claim_outbox(db)
+        event = await claim_outbox(db, worker_id, settings.worker_stale_after_seconds)
         if event is None:
             return False
         event_id = event.id
@@ -153,15 +172,16 @@ async def drain(
     settings: Settings,
     worker_id: str,
     *,
+    cache: Cache | None = None,
     max_jobs: int | None = None,
 ) -> int:
     count = 0
     while max_jobs is None or count < max_jobs:
-        did_work = await run_one_job(session_factory, settings, worker_id)
+        did_work = await run_one_job(session_factory, settings, worker_id, cache)
         if not did_work:
             break
         count += 1
-    while await run_one_outbox(session_factory, settings):
+    while await run_one_outbox(session_factory, settings, worker_id):
         pass
     return count
 
@@ -169,27 +189,39 @@ async def drain(
 async def run_forever(settings: Settings, worker_id: str) -> None:
     engine = build_engine(settings)
     session_factory = build_session_factory(engine)
+    cache = _build_cache(settings)
     try:
         async with session_factory() as db:
-            recovered = await recover_stale_jobs(db, settings.worker_stale_after_seconds)
-            if recovered:
-                logger.warning("recovered stale jobs", extra={"count": recovered})
+            recovered_jobs = await recover_stale_jobs(db, settings.worker_stale_after_seconds)
+            if recovered_jobs:
+                logger.warning("recovered stale jobs", extra={"count": recovered_jobs})
+            recovered_events = await recover_stale_outbox(
+                db, settings.worker_stale_after_seconds
+            )
+            if recovered_events:
+                logger.warning("recovered stale outbox events", extra={"count": recovered_events})
         while True:
-            processed = await drain(session_factory, settings, worker_id)
+            processed = await drain(session_factory, settings, worker_id, cache=cache)
             if processed == 0:
                 await asyncio.sleep(settings.worker_poll_interval_seconds)
     finally:
+        if cache is not None:
+            await cache.close()
         await engine.dispose()
 
 
 async def run_once(settings: Settings, worker_id: str) -> int:
     engine = build_engine(settings)
     session_factory = build_session_factory(engine)
+    cache = _build_cache(settings)
     try:
         async with session_factory() as db:
             await recover_stale_jobs(db, settings.worker_stale_after_seconds)
-        return await drain(session_factory, settings, worker_id)
+            await recover_stale_outbox(db, settings.worker_stale_after_seconds)
+        return await drain(session_factory, settings, worker_id, cache=cache)
     finally:
+        if cache is not None:
+            await cache.close()
         await engine.dispose()
 
 

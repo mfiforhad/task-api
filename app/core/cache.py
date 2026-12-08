@@ -1,6 +1,7 @@
 import json
 import logging
 from typing import Any
+from uuid import UUID
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -58,3 +59,10 @@ class Cache:
             await self._client.aclose()
         except RedisError:
             logger.warning("cache close failed", exc_info=True)
+
+
+async def invalidate_task_stats(cache: Cache, owner_id: UUID | None) -> None:
+    keys = ["tasks:stats:all"]
+    if owner_id is not None:
+        keys.append(f"tasks:stats:{owner_id}")
+    await cache.delete(*keys)

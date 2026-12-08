@@ -2,11 +2,14 @@ import asyncio
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.cache import Cache, invalidate_task_stats
 from app.core.config import Settings
 from app.models import Job, Task
 
 
-async def run_import_job(job: Job, db: AsyncSession, settings: Settings) -> dict:
+async def run_import_job(
+    job: Job, db: AsyncSession, settings: Settings, cache: Cache | None = None
+) -> dict:
     """Create the requested tasks, resuming from `job.processed`.
 
     Work and progress are committed together. If a worker dies after creating a
@@ -27,6 +30,8 @@ async def run_import_job(job: Job, db: AsyncSession, settings: Settings) -> dict
         await db.commit()
         await asyncio.sleep(settings.job_step_delay_seconds)
 
+    if cache is not None:
+        await invalidate_task_stats(cache, job.owner_id)
     return {"created": len(titles) - skipped, "skipped": skipped}
 
 

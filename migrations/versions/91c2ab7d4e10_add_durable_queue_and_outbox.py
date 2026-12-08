@@ -56,6 +56,9 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("processed_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("locked_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("locked_by", sa.String(length=100), nullable=True),
+        sa.Column("dead_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("last_error", sa.Text(), nullable=True),
         sa.Column(
             "created_at",
@@ -68,7 +71,7 @@ def upgrade() -> None:
     op.create_index(
         "ix_outbox_claim",
         "outbox_events",
-        ["processed_at", "available_at", "created_at"],
+        ["processed_at", "dead_at", "available_at", "created_at"],
         unique=False,
     )
 

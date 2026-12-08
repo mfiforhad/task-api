@@ -108,7 +108,9 @@ def client() -> Generator[TestClient, None, None]:
 def run_worker() -> Callable[[], int]:
     def _run() -> int:
         settings = get_settings().model_copy(update={"job_step_delay_seconds": 0.0})
-        return asyncio.run(drain(TestingSessionLocal, settings, "test-worker"))
+        return asyncio.run(
+            drain(TestingSessionLocal, settings, "test-worker", cache=app.state.cache)
+        )
 
     return _run
 

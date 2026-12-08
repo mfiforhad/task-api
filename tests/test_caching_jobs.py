@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Callable
+from uuid import UUID
 
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -7,6 +8,7 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.main import app
 from app.models import Job, OutboxEvent, Task
+from app.services.queue import claim_outbox
 from app.worker import drain
 
 
@@ -128,3 +130,68 @@ def test_import_rate_limit_returns_429(client: TestClient, user: dict) -> None:
 
     limited = client.post("/api/v1/tasks/import", json=payload)
     assert limited.headers["Retry-After"].isdigit()
+
+
+def test_import_completion_invalidates_stats(
+    client: TestClient, user: dict, run_worker: Callable[[], int]
+) -> None:
+    assert client.get("/api/v1/tasks/stats").json()["total"] == 0
+
+    response = client.post(
+        "/api/v1/tasks/import",
+        json={"owner_id": user["id"], "titles": ["Fresh A", "Fresh B"]},
+    )
+    assert response.status_code == 202
+    assert run_worker() == 1
+
+    stats = client.get("/api/v1/tasks/stats").json()
+    assert stats["total"] == 2
+    assert stats["by_status"] == {"todo": 2}
+
+
+def test_outbox_claim_is_leased(client: TestClient) -> None:
+    async def seed() -> str:
+        async with app.state.session_factory() as db:
+            event = OutboxEvent(topic="task.import.completed", payload={})
+            db.add(event)
+            await db.commit()
+            return str(event.id)
+
+    event_id = asyncio.run(seed())
+
+    async def claim_twice() -> tuple[OutboxEvent | None, OutboxEvent | None]:
+        async with app.state.session_factory() as db:
+            first = await claim_outbox(db, "relay-a", 300)
+        async with app.state.session_factory() as db:
+            second = await claim_outbox(db, "relay-b", 300)
+        return first, second
+
+    first, second = asyncio.run(claim_twice())
+    assert first is not None
+    assert first.id == UUID(event_id)
+    assert second is None
+
+
+def test_outbox_failure_retries_then_dies(client: TestClient) -> None:
+    async def seed() -> str:
+        async with app.state.session_factory() as db:
+            event = OutboxEvent(topic="unknown.topic", payload={}, max_attempts=2)
+            db.add(event)
+            await db.commit()
+            return str(event.id)
+
+    event_id = asyncio.run(seed())
+    settings = get_settings().model_copy(update={"job_retry_backoff_seconds": 0.0})
+    asyncio.run(drain(app.state.session_factory, settings, "outbox-worker"))
+
+    async def read_event() -> OutboxEvent:
+        async with app.state.session_factory() as db:
+            event = await db.get(OutboxEvent, UUID(event_id))
+            assert event is not None
+            return event
+
+    event = asyncio.run(read_event())
+    assert event.dead_at is not None
+    assert event.attempts == 2
+    assert event.locked_at is None
+    assert "unknown outbox topic" in (event.last_error or "")
