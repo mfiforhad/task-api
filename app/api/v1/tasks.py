@@ -7,13 +7,20 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Header, Query, Request, Response, status
+from fastapi import APIRouter, Header, Query, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.api.deps import CurrentUser, DbSession, PaginationDep, SettingsDep, TaskDep
+from app.api.deps import (
+    CurrentUser,
+    DbSession,
+    ImportRateLimit,
+    PaginationDep,
+    SettingsDep,
+    TaskDep,
+)
 from app.core.exceptions import (
     BadRequestError,
     ForbiddenError,
@@ -22,17 +29,18 @@ from app.core.exceptions import (
     PayloadTooLargeError,
 )
 from app.core.rbac import is_admin
-from app.models import IdempotencyRecord, Job, Task, User
+from app.models import IdempotencyRecord, Task, User
 from app.schemas.common import CursorPage, Page
 from app.schemas.job import JobAccepted, TaskImport
 from app.schemas.task import (
     BulkTaskCreate,
     TaskCreate,
     TaskRead,
+    TaskStats,
     TaskStatus,
     TaskUpdate,
 )
-from app.services.jobs import run_import_job
+from app.services.queue import enqueue_job
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
@@ -126,6 +134,14 @@ def _request_hash(payload: TaskCreate) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+async def _invalidate_stats(request: Request, *owner_ids: UUID | None) -> None:
+    if not request.app.state.settings.cache_enabled:
+        return
+    keys = ["tasks:stats:all"]
+    keys.extend(f"tasks:stats:{owner_id}" for owner_id in owner_ids if owner_id is not None)
+    await request.app.state.cache.delete(*keys)
+
+
 @router.post(
     "",
     response_model=TaskRead,
@@ -134,6 +150,7 @@ def _request_hash(payload: TaskCreate) -> str:
 )
 async def create_task(
     payload: TaskCreate,
+    request: Request,
     db: DbSession,
     settings: SettingsDep,
     current_user: CurrentUser,
@@ -211,6 +228,7 @@ async def create_task(
         )
 
     await db.refresh(task)
+    await _invalidate_stats(request, owner_id)
     return task
 
 
@@ -359,6 +377,7 @@ async def legacy_list_tasks(
 )
 async def bulk_create_tasks(
     payload: BulkTaskCreate,
+    request: Request,
     db: DbSession,
     settings: SettingsDep,
     current_user: CurrentUser,
@@ -383,6 +402,7 @@ async def bulk_create_tasks(
     await db.commit()
     for task in tasks:
         await db.refresh(task)
+    await _invalidate_stats(request, owner_id)
     return tasks
 
 
@@ -394,11 +414,11 @@ async def bulk_create_tasks(
 )
 async def import_tasks(
     payload: TaskImport,
-    background_tasks: BackgroundTasks,
     request: Request,
     db: DbSession,
     settings: SettingsDep,
     current_user: CurrentUser,
+    rate_limit: ImportRateLimit,
 ) -> JobAccepted:
     if len(payload.titles) > settings.max_bulk_tasks:
         raise PayloadTooLargeError(f"At most {settings.max_bulk_tasks} titles per import")
@@ -407,29 +427,54 @@ async def import_tasks(
     if await db.get(User, owner_id) is None:
         raise NotFoundError("Owner not found")
 
-    job = Job(
-        owner_id=owner_id,
+    job = await enqueue_job(
+        db,
         kind="task_import",
-        status="queued",
+        owner_id=owner_id,
+        payload={"titles": payload.titles},
         total=len(payload.titles),
+        max_attempts=settings.job_max_attempts,
     )
-    db.add(job)
-    await db.commit()
-    await db.refresh(job)
-
-    background_tasks.add_task(
-        run_import_job,
-        job.id,
-        owner_id,
-        payload.titles,
-        request.app.state.session_factory,
-        settings.job_step_delay_seconds,
-    )
+    await _invalidate_stats(request, owner_id)
     return JobAccepted(
         job_id=job.id,
         status="queued",
         status_url=f"/api/v1/jobs/{job.id}",
     )
+
+
+@router.get("/stats", response_model=TaskStats, summary="Task counts by status (cached)")
+async def task_stats(
+    request: Request, db: DbSession, current_user: CurrentUser
+) -> TaskStats:
+    owner_scope = None if is_admin(current_user.role) else current_user.id
+    scope = "all" if owner_scope is None else str(owner_scope)
+    key = f"tasks:stats:{scope}"
+    cache = request.app.state.cache
+
+    if request.app.state.settings.cache_enabled:
+        cached = await cache.get_json(key)
+        if cached is not None:
+            return TaskStats.model_validate(cached)
+
+    conditions: list[ColumnElement[bool]] = [Task.deleted_at.is_(None)]
+    if owner_scope is not None:
+        conditions.append(Task.owner_id == owner_scope)
+    rows = (
+        await db.execute(
+            select(Task.status, func.count()).where(*conditions).group_by(Task.status)
+        )
+    ).all()
+    by_status = {status: count for status, count in rows}
+    stats = TaskStats(total=sum(by_status.values()), by_status=by_status)
+
+    if request.app.state.settings.cache_enabled:
+        await cache.set_json(
+            key,
+            stats.model_dump(),
+            ttl_seconds=request.app.state.settings.cache_ttl_seconds,
+        )
+    return stats
 
 
 @router.get("/{task_id}", response_model=TaskRead, summary="Get one task")
@@ -438,7 +483,9 @@ async def get_task(task: TaskDep) -> Task:
 
 
 @router.patch("/{task_id}", response_model=TaskRead, summary="Update a task")
-async def update_task(payload: TaskUpdate, task: TaskDep, db: DbSession) -> Task:
+async def update_task(
+    payload: TaskUpdate, request: Request, task: TaskDep, db: DbSession
+) -> Task:
     updates = payload.model_dump(exclude_unset=True)
     if updates.get("title") is None and "title" in updates:
         raise BadRequestError("title cannot be null")
@@ -448,11 +495,13 @@ async def update_task(payload: TaskUpdate, task: TaskDep, db: DbSession) -> Task
         setattr(task, field, value)
     await db.commit()
     await db.refresh(task)
+    await _invalidate_stats(request, task.owner_id)
     return task
 
 
 @router.delete("/{task_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Soft-delete a task")
-async def delete_task(task: TaskDep, db: DbSession) -> Response:
+async def delete_task(request: Request, task: TaskDep, db: DbSession) -> Response:
     task.deleted_at = datetime.now(UTC)
     await db.commit()
+    await _invalidate_stats(request, task.owner_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

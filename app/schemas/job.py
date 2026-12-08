@@ -22,6 +22,8 @@ class JobRead(BaseModel):
     status: str
     total: int
     processed: int
+    attempts: int
+    max_attempts: int
     error: str | None
     result: dict | None
     created_at: datetime

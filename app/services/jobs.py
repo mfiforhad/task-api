@@ -1,37 +1,36 @@
 import asyncio
-from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings
 from app.models import Job, Task
 
 
-async def run_import_job(
-    job_id: UUID,
-    owner_id: UUID,
-    titles: list[str],
-    session_factory: async_sessionmaker[AsyncSession],
-    delay_seconds: float,
-) -> None:
-    async with session_factory() as db:
-        job = await db.get(Job, job_id)
-        if job is None:
-            return
-        try:
-            job.status = "running"
-            await db.commit()
-            for title in titles:
-                db.add(Task(owner_id=owner_id, title=title))
-                job.processed += 1
-                await db.commit()
-                await asyncio.sleep(delay_seconds)
-            job.status = "succeeded"
-            job.result = {"created": len(titles)}
-            await db.commit()
-        except Exception as exc:  # noqa: BLE001
-            await db.rollback()
-            failed = await db.get(Job, job_id)
-            if failed is not None:
-                failed.status = "failed"
-                failed.error = str(exc)
-                await db.commit()
+async def run_import_job(job: Job, db: AsyncSession, settings: Settings) -> dict:
+    """Create the requested tasks, resuming from `job.processed`.
+
+    Work and progress are committed together. If a worker dies after creating a
+    task, the recorded progress has advanced with it, so a retry skips the work
+    that already happened instead of duplicating it.
+    """
+    payload = job.payload or {}
+    titles = list(payload.get("titles", []))
+    if len(titles) != job.total:
+        raise ValueError("job payload does not match the recorded total")
+    if job.owner_id is None:
+        raise ValueError("import job has no owner")
+
+    skipped = job.processed
+    for index in range(skipped, len(titles)):
+        db.add(Task(owner_id=job.owner_id, title=titles[index]))
+        job.processed = index + 1
+        await db.commit()
+        await asyncio.sleep(settings.job_step_delay_seconds)
+
+    return {"created": len(titles) - skipped, "skipped": skipped}
+
+
+def execute_job(kind: str):
+    if kind == "task_import":
+        return run_import_job
+    raise ValueError(f"unknown job kind: {kind}")

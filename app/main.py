@@ -4,13 +4,17 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from redis.asyncio import Redis
 
 from app.api.errors import install_error_handlers
 from app.api.v1.router import router as v1_router
+from app.core.cache import Cache
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware, SecurityHeadersMiddleware
+from app.core.rate_limit import login_limiter
 from app.db.session import build_engine, build_session_factory
+from app.services.rate_limit import RedisRateLimiter
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -24,7 +28,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.engine = engine
         app.state.session_factory = build_session_factory(engine)
         app.state.http_client = httpx.AsyncClient(timeout=settings.integration_timeout_seconds)
+        redis = Redis.from_url(settings.redis_url, decode_responses=True)
+        app.state.redis = redis
+        app.state.cache = Cache(redis)
+        app.state.rate_limiter = RedisRateLimiter(redis, fallback=login_limiter)
         yield
+        await app.state.cache.close()
         await app.state.http_client.aclose()
         await engine.dispose()
 

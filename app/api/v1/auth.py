@@ -229,7 +229,7 @@ async def login(
 ) -> TokenResponse:
     email = str(payload.email)
     ip = request.client.host if request.client else "unknown"
-    retry_after = login_limiter.hit(
+    retry_after = await login_limiter.hit(
         f"login:{ip}:{email.lower()}",
         settings.login_rate_limit_per_minute,
         window_seconds=60,

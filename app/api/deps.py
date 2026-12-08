@@ -9,7 +9,12 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
-from app.core.exceptions import ForbiddenError, NotFoundError, UnauthorizedError
+from app.core.exceptions import (
+    ForbiddenError,
+    NotFoundError,
+    TooManyRequestsError,
+    UnauthorizedError,
+)
 from app.core.rbac import is_admin
 from app.core.security import ACCESS_TOKEN, decode_token
 from app.models import Task, User
@@ -72,6 +77,27 @@ async def get_current_user(
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+async def enforce_import_rate_limit(
+    request: Request, current_user: CurrentUser, settings: SettingsDep
+) -> None:
+    if not settings.rate_limit_enabled:
+        return
+    limiter = request.app.state.rate_limiter
+    retry_after = await limiter.hit(
+        f"import:{current_user.id}",
+        settings.import_rate_limit_per_minute,
+        window_seconds=60,
+    )
+    if retry_after is not None:
+        raise TooManyRequestsError(
+            "Import rate limit exceeded. Try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+ImportRateLimit = Annotated[None, Depends(enforce_import_rate_limit)]
 
 
 def require_admin(current_user: CurrentUser) -> User:

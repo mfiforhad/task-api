@@ -106,7 +106,9 @@ def test_idempotency_key_rejects_different_payload(client: TestClient, user: dic
     assert second.json()["code"] == "idempotency_conflict"
 
 
-def test_import_job_runs_and_reports_status(client: TestClient, user: dict) -> None:
+def test_import_job_runs_and_reports_status(
+    client: TestClient, user: dict, run_worker
+) -> None:
     response = client.post(
         "/api/v1/tasks/import",
         json={"owner_id": user["id"], "titles": ["Imported A", "Imported B"]},
@@ -116,12 +118,14 @@ def test_import_job_runs_and_reports_status(client: TestClient, user: dict) -> N
     job = response.json()
     assert job["status"] == "queued"
 
+    assert run_worker() == 1
+
     status_response = client.get(job["status_url"])
     assert status_response.status_code == 200
     status_body = status_response.json()
     assert status_body["status"] == "succeeded"
     assert status_body["processed"] == 2
-    assert status_body["result"] == {"created": 2}
+    assert status_body["result"] == {"created": 2, "skipped": 0}
 
     listed = client.get("/api/v1/tasks", params={"owner_id": user["id"]})
     assert listed.json()["total"] == 2

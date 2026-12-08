@@ -75,6 +75,11 @@ class BulkTaskCreate(BaseModel):
     tasks: list[TaskBulkItem] = Field(min_length=1, max_length=100)
 
 
+class TaskStats(BaseModel):
+    total: int
+    by_status: dict[str, int]
+
+
 class TaskRead(BaseModel):
     id: UUID
     owner_id: UUID

@@ -15,7 +15,7 @@ class InMemoryRateLimiter:
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
 
-    def hit(self, key: str, limit: int, window_seconds: float) -> int | None:
+    async def hit(self, key: str, limit: int, window_seconds: float) -> int | None:
         """Record one hit. Return retry-after seconds when the limit is exceeded."""
         now = time.monotonic()
         cutoff = now - window_seconds

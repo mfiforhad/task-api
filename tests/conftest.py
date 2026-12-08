@@ -1,5 +1,7 @@
-from collections.abc import AsyncGenerator, Generator
+import asyncio
+from collections.abc import AsyncGenerator, Callable, Generator
 
+import fakeredis.aioredis
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
@@ -8,12 +10,15 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
 from app.api.deps import get_db
+from app.core.cache import Cache
 from app.core.config import get_settings
 from app.core.rate_limit import login_limiter
 from app.core.security import hash_password
 from app.db.base import Base
 from app.main import app
 from app.models import User
+from app.services.rate_limit import RedisRateLimiter
+from app.worker import drain
 
 settings = get_settings()
 test_engine = create_engine(settings.test_database_url)
@@ -45,8 +50,8 @@ def clean_tables() -> Generator[None, None, None]:
     with test_engine.begin() as connection:
         connection.execute(
             text(
-                "TRUNCATE audit_logs, refresh_tokens, action_tokens, jobs, "
-                "idempotency_records, comments, tasks, users "
+                "TRUNCATE audit_logs, refresh_tokens, action_tokens, outbox_events, "
+                "jobs, idempotency_records, comments, tasks, users "
                 "RESTART IDENTITY CASCADE"
             )
         )
@@ -85,6 +90,10 @@ def client() -> Generator[TestClient, None, None]:
     _install_db_override()
     with TestClient(app) as test_client:
         app.state.session_factory = TestingSessionLocal
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        app.state.redis = fake_redis
+        app.state.cache = Cache(fake_redis)
+        app.state.rate_limiter = RedisRateLimiter(fake_redis, fallback=login_limiter)
         login = test_client.post(
             "/api/v1/auth/login",
             json={"email": ADMIN_EMAIL, "password": TEST_PASSWORD},
@@ -93,6 +102,15 @@ def client() -> Generator[TestClient, None, None]:
         test_client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
         yield test_client
     app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def run_worker() -> Callable[[], int]:
+    def _run() -> int:
+        settings = get_settings().model_copy(update={"job_step_delay_seconds": 0.0})
+        return asyncio.run(drain(TestingSessionLocal, settings, "test-worker"))
+
+    return _run
 
 
 @pytest.fixture

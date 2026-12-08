@@ -40,7 +40,16 @@ class Settings(BaseSettings):
     docs_enabled: bool = True
     idempotency_ttl_seconds: int = 86_400
     job_step_delay_seconds: float = 0.05
+    job_max_attempts: int = 5
+    job_retry_backoff_seconds: float = 2.0
+    worker_poll_interval_seconds: float = 1.0
+    worker_stale_after_seconds: int = 300
     max_bulk_tasks: int = 100
+    redis_url: str = "redis://localhost:6379/0"
+    cache_enabled: bool = True
+    cache_ttl_seconds: int = 30
+    rate_limit_enabled: bool = True
+    import_rate_limit_per_minute: int = 10
     integration_timeout_seconds: float = 2.0
     integration_max_concurrency: int = 5
     integration_targets: list[IntegrationTarget] = Field(
