@@ -1,4 +1,5 @@
 import asyncio
+import uuid
 from collections.abc import AsyncGenerator, Callable, Generator
 
 import fakeredis.aioredis
@@ -19,6 +20,7 @@ from app.main import app
 from app.models import User
 from app.services.rate_limit import RedisRateLimiter
 from app.services.realtime import Realtime
+from app.services.storage import build_storage
 from app.worker import drain
 
 settings = get_settings()
@@ -43,6 +45,8 @@ ADMIN_EMAIL = "admin@example.com"
 @pytest.fixture(scope="session", autouse=True)
 def create_schema() -> Generator[None, None, None]:
     Base.metadata.drop_all(test_engine)
+    with test_engine.begin() as connection:
+        connection.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
     Base.metadata.create_all(test_engine)
     yield
     Base.metadata.drop_all(test_engine)
@@ -55,7 +59,8 @@ def clean_tables() -> Generator[None, None, None]:
     with test_engine.begin() as connection:
         connection.execute(
             text(
-                "TRUNCATE chat_messages, chat_room_members, chat_rooms, audit_logs, "
+                "TRUNCATE inbound_webhook_events, webhook_deliveries, webhook_endpoints, "
+                "attachments, chat_messages, chat_room_members, chat_rooms, audit_logs, "
                 "refresh_tokens, action_tokens, outbox_events, jobs, idempotency_records, "
                 "comments, tasks, users "
                 "RESTART IDENTITY CASCADE"
@@ -73,7 +78,7 @@ def _install_db_override() -> None:
 
 
 @pytest.fixture
-def client() -> Generator[TestClient, None, None]:
+def client(tmp_path) -> Generator[TestClient, None, None]:
     """`client` is an authenticated administrator.
 
     Chapter 08 changed task access to require a token. Existing chapter 06/07
@@ -95,6 +100,15 @@ def client() -> Generator[TestClient, None, None]:
 
     _install_db_override()
     with TestClient(app) as test_client:
+        test_settings = settings.model_copy(
+            update={
+                "storage_dir": str(tmp_path / "uploads"),
+                "job_step_delay_seconds": 0.0,
+                "email_via_worker": False,
+            }
+        )
+        app.state.settings = test_settings
+        app.state.storage = build_storage(test_settings)
         app.state.session_factory = TestingSessionLocal
         fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         app.state.redis = fake_redis
@@ -114,12 +128,47 @@ def client() -> Generator[TestClient, None, None]:
 @pytest.fixture
 def run_worker() -> Callable[[], int]:
     def _run() -> int:
-        settings = get_settings().model_copy(update={"job_step_delay_seconds": 0.0})
+        worker_settings = app.state.settings.model_copy(
+            update={"job_step_delay_seconds": 0.0}
+        )
         return asyncio.run(
-            drain(TestingSessionLocal, settings, "test-worker", cache=app.state.cache)
+            drain(
+                TestingSessionLocal,
+                worker_settings,
+                "test-worker",
+                cache=app.state.cache,
+            )
         )
 
     return _run
+
+
+@pytest.fixture
+def member_token(client: TestClient) -> dict:
+    email = f"member-{uuid.uuid4().hex}@example.com"
+    member = User(
+        email=email,
+        hashed_password=hash_password(TEST_PASSWORD),
+        display_name="Member",
+        full_name="Test Member",
+        role="member",
+        is_verified=True,
+        is_active=True,
+    )
+    with sync_session_factory() as seed:
+        seed.add(member)
+        seed.commit()
+        seed.refresh(member)
+        member_id = member.id
+    response = client.post(
+        "/api/v1/auth/login", json={"email": email, "password": TEST_PASSWORD}
+    )
+    assert response.status_code == 200, response.text
+    return {
+        "id": member_id,
+        "email": email,
+        "headers": {"Authorization": f"Bearer {response.json()['access_token']}"},
+    }
 
 
 @pytest.fixture

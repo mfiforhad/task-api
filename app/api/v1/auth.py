@@ -9,7 +9,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import CurrentUser, DbSession, SettingsDep
 from app.core.config import Settings
-from app.core.email import send_email
+from app.core.email import render_email, send_email
 from app.core.exceptions import (
     BadRequestError,
     ConflictError,
@@ -45,6 +45,7 @@ from app.schemas.auth import (
 )
 from app.schemas.user import UserRead
 from app.services.audit import record_audit
+from app.services.queue import enqueue_job
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -103,9 +104,9 @@ def _token_response(user: User, access_token: str, settings: Settings) -> TokenR
     )
 
 
-async def _send_action_link(
+def _action_message(
     settings: Settings, user: User, purpose: str, raw_token: str
-) -> None:
+) -> dict:
     if purpose == PURPOSE_VERIFY_EMAIL:
         path = "verify-email"
         subject = "Verify your Task API email"
@@ -116,12 +117,26 @@ async def _send_action_link(
         action = "Reset"
 
     link = f"{settings.email_links_base_url}/{path}?token={raw_token}"
-    body = (
-        f"Hi {user.display_name},\n\n"
-        f"{action} your account by opening this link:\n{link}\n\n"
-        "If you did not request this, you can ignore the message.\n"
+    return {
+        "to": user.email,
+        "subject": subject,
+        "template": "action",
+        "context": {
+            "display_name": user.display_name,
+            "action": action,
+            "link": link,
+        },
+    }
+
+
+async def _send_action_link(
+    settings: Settings, user: User, purpose: str, raw_token: str
+) -> None:
+    message = _action_message(settings, user, purpose, raw_token)
+    text, html = render_email(message["template"], message["context"])
+    await run_in_threadpool(
+        send_email, settings, user.email, message["subject"], text, html
     )
-    await run_in_threadpool(send_email, settings, user.email, subject, body)
 
 
 async def _issue_action_token(
@@ -141,7 +156,18 @@ async def _issue_action_token(
             expires_at=_now() + timedelta(minutes=ttl_minutes),
         )
     )
-    await _send_action_link(settings, user, purpose, raw)
+    if settings.email_via_worker:
+        message = _action_message(settings, user, purpose, raw)
+        await enqueue_job(
+            db,
+            kind="email.send",
+            owner_id=user.id,
+            payload=message,
+            total=1,
+            max_attempts=settings.job_max_attempts,
+        )
+    else:
+        await _send_action_link(settings, user, purpose, raw)
     return raw
 
 

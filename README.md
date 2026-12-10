@@ -5,6 +5,9 @@ Chapter 07 added validated settings, structured request logs, RFC 9457 problem d
 cursor pagination, idempotency keys, CSV export, bulk creates, and long-running import jobs.
 Chapter 08 adds email/password authentication, JWT access tokens, refresh-token rotation,
 RBAC, object-level authorization, login throttling, audit logging, and security headers.
+Chapter 09 adds external-service fan-out; Chapter 10 adds the durable queue, outbox, and
+worker; Chapter 11 adds uploads and object storage, worker-backed email, signed webhooks,
+CSV/Excel import, and full-text search.
 
 ## Requirements
 
@@ -19,9 +22,10 @@ Copy-Item .env.example .env
 uv sync
 uv run alembic upgrade head
 uv run uvicorn app.main:app --reload
+uv run python -m app.worker
 ```
 
-Open http://127.0.0.1:8000/docs.
+Run the worker in a second terminal. Open http://127.0.0.1:8000/docs.
 
 ## Authentication
 
@@ -68,6 +72,16 @@ refresh token; reusing a revoked token revokes the whole token family.
 | GET | `/api/v1/tasks/{task_id}` | Fetch one task (404 for other owners) |
 | PATCH | `/api/v1/tasks/{task_id}` | Partially update a task |
 | DELETE | `/api/v1/tasks/{task_id}` | Soft-delete a task |
+| POST | `/api/v1/attachments` | Stream an upload with a 5 MB cap |
+| POST | `/api/v1/attachments/presign` | Create an S3 pre-signed PUT |
+| POST | `/api/v1/attachments/{id}/complete` | Verify and finalize a direct upload |
+| GET | `/api/v1/attachments/{id}` | Download or redirect to a signed URL |
+| POST | `/api/v1/webhooks/endpoints` | Register an outgoing webhook |
+| GET | `/api/v1/webhooks/endpoints/{id}/deliveries` | Inspect delivery attempts |
+| POST | `/api/v1/webhooks/inbound/{provider}` | Receive a signed provider callback |
+| POST | `/api/v1/imports` | Upload CSV/XLSX for asynchronous import |
+| GET | `/api/v1/imports/{job_id}/errors.csv` | Download row-level import errors |
+| GET | `/api/v1/search/tasks` | Ranked full-text search with snippets |
 
 Errors use `application/problem+json` with `type`, `title`, `status`, `detail`,
 `instance`, `code`, and `request_id`.
@@ -77,5 +91,5 @@ Errors use `application/problem+json` with `type`, `title`, `status`, `detail`,
 ```powershell
 uv run pytest -q
 uv run ruff check app tests
-uv run mypy app
+uv run mypy app tests
 ```

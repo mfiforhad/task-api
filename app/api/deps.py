@@ -18,6 +18,7 @@ from app.core.exceptions import (
 from app.core.rbac import is_admin
 from app.core.security import ACCESS_TOKEN, decode_token
 from app.models import Task, User
+from app.services.storage import Storage
 
 
 async def get_db(request: Request) -> AsyncGenerator[AsyncSession, None]:
@@ -34,9 +35,14 @@ def get_http_client(request: Request) -> httpx.AsyncClient:
     return request.app.state.http_client
 
 
+def get_storage(request: Request) -> Storage:
+    return request.app.state.storage
+
+
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 SettingsDep = Annotated[Settings, Depends(get_app_settings)]
 HttpClient = Annotated[httpx.AsyncClient, Depends(get_http_client)]
+StorageDep = Annotated[Storage, Depends(get_storage)]
 
 bearer_scheme = HTTPBearer(auto_error=False)
 

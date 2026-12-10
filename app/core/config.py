@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field, SecretStr, field_validator, model_validat
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["development", "test", "staging", "production"]
+StorageBackend = Literal["local", "s3"]
 
 DEFAULT_DEV_SECRET = "dev-only-change-me-0123456789abcdef"
 
@@ -63,6 +64,32 @@ class Settings(BaseSettings):
             IntegrationTarget(name="shipping", url="https://example.test/shipping/health"),
         ]
     )
+    storage_backend: StorageBackend = "local"
+    storage_dir: str = "./var/uploads"
+    max_upload_bytes: int = Field(default=5_242_880, gt=0)
+    allowed_upload_types: list[str] = Field(
+        default_factory=lambda: [
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "application/pdf",
+            "text/csv",
+            "text/plain",
+        ]
+    )
+    presign_expiry_seconds: int = Field(default=300, gt=0)
+    s3_bucket: str | None = None
+    s3_endpoint_url: str | None = None
+    s3_region: str | None = None
+    s3_access_key: str | None = None
+    s3_secret_key: SecretStr | None = None
+    webhook_timeout_seconds: float = Field(default=5.0, gt=0)
+    webhook_max_attempts: int = Field(default=8, ge=1)
+    webhook_backoff_seconds: float = Field(default=2.0, gt=0)
+    webhook_signature_tolerance_seconds: int = Field(default=300, gt=0)
+    inbound_webhook_secret: SecretStr = SecretStr("dev-inbound-webhook-secret")
+    import_max_rows: int = Field(default=50_000, ge=1)
+    email_via_worker: bool = True
 
     jwt_issuer: str = "task-api"
     jwt_audience: str = "task-api-users"
@@ -77,6 +104,9 @@ class Settings(BaseSettings):
     smtp_host: str | None = None
     smtp_port: int = 1025
     smtp_from: str = "no-reply@taskapi.local"
+    smtp_use_tls: bool = False
+    smtp_user: str | None = None
+    smtp_password: SecretStr | None = None
     email_links_base_url: str = "http://localhost:8000"
 
     @property

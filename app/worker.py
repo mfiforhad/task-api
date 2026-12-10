@@ -22,6 +22,7 @@ from app.services.queue import (
     recover_stale_jobs,
     recover_stale_outbox,
 )
+from app.services.webhook_delivery import drain_webhooks
 
 logger = logging.getLogger("app.worker")
 
@@ -41,16 +42,17 @@ async def complete_job(db: AsyncSession, job_id, result: dict) -> None:
     job.finished_at = now()
     job.locked_at = None
     job.locked_by = None
-    db.add(
-        OutboxEvent(
-            topic="task.import.completed",
-            payload={
-                "job_id": str(job.id),
-                "owner_id": str(job.owner_id) if job.owner_id else None,
-                "created": result["created"],
-            },
+    if job.kind == "task_import":
+        db.add(
+            OutboxEvent(
+                topic="task.import.completed",
+                payload={
+                    "job_id": str(job.id),
+                    "owner_id": str(job.owner_id) if job.owner_id else None,
+                    "created": result.get("created", 0),
+                },
+            )
         )
-    )
     await db.commit()
 
 
@@ -183,6 +185,7 @@ async def drain(
         count += 1
     while await run_one_outbox(session_factory, settings, worker_id):
         pass
+    await drain_webhooks(session_factory, settings)
     return count
 
 

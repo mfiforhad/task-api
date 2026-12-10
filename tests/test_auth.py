@@ -14,7 +14,9 @@ TOKEN_PATTERN = re.compile(r"token=([A-Za-z0-9_\-]+)")
 def outbox(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
     sent: list[dict[str, str]] = []
 
-    def fake_send(settings, to: str, subject: str, body: str) -> None:
+    def fake_send(
+        settings, to: str, subject: str, body: str, html_body: str | None = None
+    ) -> None:
         sent.append({"to": to, "subject": subject, "body": body})
 
     monkeypatch.setattr("app.api.v1.auth.send_email", fake_send)

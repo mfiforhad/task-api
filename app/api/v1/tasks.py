@@ -41,8 +41,16 @@ from app.schemas.task import (
     TaskUpdate,
 )
 from app.services.queue import enqueue_job
+from app.services.webhook_delivery import create_deliveries
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
+
+def _safe_cell(value: object) -> str:
+    text = "" if value is None else str(value)
+    if text.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + text
+    return text
+
 
 SORT_COLUMNS = {
     "created_at": Task.created_at,
@@ -228,6 +236,18 @@ async def create_task(
         )
 
     await db.refresh(task)
+    await create_deliveries(
+        db,
+        "task.created",
+        {
+            "id": str(task.id),
+            "owner_id": str(task.owner_id),
+            "title": task.title,
+            "status": task.status,
+        },
+        owner_id=task.owner_id,
+    )
+    await db.commit()
     await _invalidate_stats(request, owner_id)
     return task
 
@@ -315,7 +335,7 @@ async def export_tasks(
         buffer = io.StringIO()
         writer = csv.writer(buffer)
         writer.writerow(["id", "owner_id", "title", "status", "created_at"])
-        yield buffer.getvalue()
+        yield "\ufeff" + buffer.getvalue()
         buffer.seek(0)
         buffer.truncate(0)
 
@@ -328,7 +348,13 @@ async def export_tasks(
             )
             async for task in result:
                 writer.writerow(
-                    [task.id, task.owner_id, task.title, task.status, task.created_at]
+                    [
+                        _safe_cell(task.id),
+                        _safe_cell(task.owner_id),
+                        _safe_cell(task.title),
+                        _safe_cell(task.status),
+                        _safe_cell(task.created_at),
+                    ]
                 )
                 yield buffer.getvalue()
                 buffer.seek(0)
@@ -493,6 +519,18 @@ async def update_task(
         setattr(task, field, value)
     await db.commit()
     await db.refresh(task)
+    await create_deliveries(
+        db,
+        "task.updated",
+        {
+            "id": str(task.id),
+            "owner_id": str(task.owner_id),
+            "title": task.title,
+            "status": task.status,
+        },
+        owner_id=task.owner_id,
+    )
+    await db.commit()
     await _invalidate_stats(request, task.owner_id)
     return task
 
