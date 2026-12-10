@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     cache_ttl_seconds: int = 30
     rate_limit_enabled: bool = True
     import_rate_limit_per_minute: int = 10
+    chat_presence_ttl_seconds: int = Field(default=30, gt=0)
+    chat_presence_heartbeat_seconds: int = Field(default=10, gt=0)
+    chat_sse_keepalive_seconds: int = Field(default=15, gt=0)
+    chat_replay_limit: int = Field(default=500, ge=1)
     integration_timeout_seconds: float = 2.0
     integration_max_concurrency: int = 5
     integration_targets: list[IntegrationTarget] = Field(

@@ -18,13 +18,18 @@ from app.db.base import Base
 from app.main import app
 from app.models import User
 from app.services.rate_limit import RedisRateLimiter
+from app.services.realtime import Realtime
 from app.worker import drain
 
 settings = get_settings()
 test_engine = create_engine(settings.test_database_url)
-sync_session_factory = sessionmaker(bind=test_engine, autoflush=False, expire_on_commit=False)
+sync_session_factory = sessionmaker(
+    bind=test_engine, autoflush=False, expire_on_commit=False
+)
 
-test_async_engine = create_async_engine(settings.test_async_database_url, poolclass=NullPool)
+test_async_engine = create_async_engine(
+    settings.test_async_database_url, poolclass=NullPool
+)
 TestingSessionLocal = async_sessionmaker(
     bind=test_async_engine,
     autoflush=False,
@@ -50,8 +55,9 @@ def clean_tables() -> Generator[None, None, None]:
     with test_engine.begin() as connection:
         connection.execute(
             text(
-                "TRUNCATE audit_logs, refresh_tokens, action_tokens, outbox_events, "
-                "jobs, idempotency_records, comments, tasks, users "
+                "TRUNCATE chat_messages, chat_room_members, chat_rooms, audit_logs, "
+                "refresh_tokens, action_tokens, outbox_events, jobs, idempotency_records, "
+                "comments, tasks, users "
                 "RESTART IDENTITY CASCADE"
             )
         )
@@ -94,6 +100,7 @@ def client() -> Generator[TestClient, None, None]:
         app.state.redis = fake_redis
         app.state.cache = Cache(fake_redis)
         app.state.rate_limiter = RedisRateLimiter(fake_redis, fallback=login_limiter)
+        app.state.realtime = Realtime(fake_redis, settings)
         login = test_client.post(
             "/api/v1/auth/login",
             json={"email": ADMIN_EMAIL, "password": TEST_PASSWORD},

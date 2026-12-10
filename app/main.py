@@ -15,6 +15,7 @@ from app.core.middleware import RequestContextMiddleware, SecurityHeadersMiddlew
 from app.core.rate_limit import login_limiter
 from app.db.session import build_engine, build_session_factory
 from app.services.rate_limit import RedisRateLimiter
+from app.services.realtime import Realtime
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -27,11 +28,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.settings = settings
         app.state.engine = engine
         app.state.session_factory = build_session_factory(engine)
-        app.state.http_client = httpx.AsyncClient(timeout=settings.integration_timeout_seconds)
+        app.state.http_client = httpx.AsyncClient(
+            timeout=settings.integration_timeout_seconds
+        )
         redis = Redis.from_url(settings.redis_url, decode_responses=True)
         app.state.redis = redis
         app.state.cache = Cache(redis)
         app.state.rate_limiter = RedisRateLimiter(redis, fallback=login_limiter)
+        app.state.realtime = Realtime(redis, settings)
         yield
         await app.state.cache.close()
         await app.state.http_client.aclose()
@@ -39,11 +43,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title=settings.app_name,
-        version="1.3.0",
+        version="1.4.0",
         description=(
             "A professional Task API: validated settings, structured logs, "
             "RFC 9457 problem details, cursor pagination, idempotency keys, "
-            "long-running jobs, authentication, and async I/O."
+            "long-running jobs, authentication, real-time chat, and async I/O."
         ),
         lifespan=lifespan,
         docs_url="/docs" if settings.docs_enabled else None,
@@ -52,11 +56,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_tags=[
             {"name": "meta", "description": "Service metadata."},
             {"name": "health", "description": "Health and readiness checks."},
-            {"name": "auth", "description": "Registration, login, refresh rotation, and password reset."},
+            {
+                "name": "auth",
+                "description": "Registration, login, refresh rotation, and password reset.",
+            },
             {"name": "users", "description": "Admin-only user lookup."},
-            {"name": "tasks", "description": "Task CRUD, cursor pagination, export, and import."},
+            {
+                "name": "tasks",
+                "description": "Task CRUD, cursor pagination, export, and import.",
+            },
             {"name": "jobs", "description": "Long-running job status."},
-            {"name": "integrations", "description": "Concurrent external service health."},
+            {
+                "name": "integrations",
+                "description": "Concurrent external service health.",
+            },
+            {
+                "name": "chat",
+                "description": "Chat rooms, history, presence, WebSockets, and SSE.",
+            },
         ],
     )
 
@@ -78,14 +95,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def root() -> dict[str, str]:
         return {
             "name": settings.app_name,
-            "version": "1.3.0",
+            "version": "1.4.0",
             "docs": "/docs" if settings.docs_enabled else "disabled",
             "api": settings.api_v1_prefix,
         }
 
     @app.get("/version", tags=["meta"], summary="Service version")
     def version() -> dict[str, str]:
-        return {"version": "1.3.0"}
+        return {"version": "1.4.0"}
 
     return app
 

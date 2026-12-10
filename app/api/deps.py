@@ -41,18 +41,21 @@ HttpClient = Annotated[httpx.AsyncClient, Depends(get_http_client)]
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
-async def get_current_user(
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
-    db: DbSession,
-    settings: SettingsDep,
+async def authenticate_access_token(
+    token: str | None, db: AsyncSession, settings: Settings
 ) -> User:
-    if credentials is None:
+    """Resolve an access token outside the HTTP dependency graph.
+
+    WebSocket and SSE handlers cannot use `HTTPBearer`, so they call this
+    helper directly after reading the token from a query parameter.
+    """
+    if not token:
         raise UnauthorizedError(
-            "Missing bearer token",
+            "Missing access token",
             headers={"WWW-Authenticate": "Bearer"},
         )
     try:
-        claims = decode_token(credentials.credentials, settings, ACCESS_TOKEN)
+        claims = decode_token(token, settings, ACCESS_TOKEN)
     except jwt.InvalidTokenError as exc:
         raise UnauthorizedError(
             "Invalid or expired access token",
@@ -74,6 +77,15 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
     return user
+
+
+async def get_current_user(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    db: DbSession,
+    settings: SettingsDep,
+) -> User:
+    token = credentials.credentials if credentials is not None else None
+    return await authenticate_access_token(token, db, settings)
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
@@ -122,7 +134,9 @@ class Pagination:
 PaginationDep = Annotated[Pagination, Depends()]
 
 
-async def get_task_or_404(task_id: UUID, db: DbSession, current_user: CurrentUser) -> Task:
+async def get_task_or_404(
+    task_id: UUID, db: DbSession, current_user: CurrentUser
+) -> Task:
     task = await db.get(Task, task_id)
     if task is None or task.deleted_at is not None:
         raise NotFoundError("Task not found")

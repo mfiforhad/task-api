@@ -1,4 +1,5 @@
 from app.models.audit_log import AuditLog
+from app.models.chat import ChatMessage, ChatRoom, ChatRoomMember
 from app.models.comment import Comment
 from app.models.idempotency import IdempotencyRecord
 from app.models.job import Job
@@ -10,6 +11,9 @@ from app.models.user import User
 __all__ = [
     "ActionToken",
     "AuditLog",
+    "ChatMessage",
+    "ChatRoom",
+    "ChatRoomMember",
     "Comment",
     "IdempotencyRecord",
     "Job",
