@@ -6,6 +6,7 @@ import socket
 from datetime import timedelta
 
 from redis.asyncio import Redis
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.cache import Cache
@@ -56,7 +57,9 @@ async def complete_job(db: AsyncSession, job_id, result: dict) -> None:
     await db.commit()
 
 
-async def fail_job(db: AsyncSession, job_id, exc: Exception, settings: Settings) -> None:
+async def fail_job(
+    db: AsyncSession, job_id, exc: Exception, settings: Settings
+) -> None:
     job = await db.get(Job, job_id)
     if job is None:
         return
@@ -70,7 +73,7 @@ async def fail_job(db: AsyncSession, job_id, exc: Exception, settings: Settings)
     else:
         delay = backoff_seconds(settings.job_retry_backoff_seconds, job.attempts)
         job.status = "queued"
-        job.run_after = now() + timedelta(seconds=delay)
+        job.run_after = func.now() + timedelta(seconds=delay)
         logger.warning(
             "job will retry",
             extra={"job_id": str(job.id), "attempt": job.attempts, "delay": delay},
@@ -88,7 +91,11 @@ async def deliver_event(event: OutboxEvent) -> None:
     if event.topic == "task.import.completed":
         logger.info(
             "outbox delivered",
-            extra={"topic": event.topic, "event_id": str(event.id), "payload": event.payload},
+            extra={
+                "topic": event.topic,
+                "event_id": str(event.id),
+                "payload": event.payload,
+            },
         )
         return
     raise ValueError(f"unknown outbox topic: {event.topic}")
@@ -105,7 +112,9 @@ async def complete_outbox(db: AsyncSession, event_id) -> None:
     await db.commit()
 
 
-async def fail_outbox(db: AsyncSession, event_id, exc: Exception, settings: Settings) -> None:
+async def fail_outbox(
+    db: AsyncSession, event_id, exc: Exception, settings: Settings
+) -> None:
     event = await db.get(OutboxEvent, event_id)
     if event is None:
         return
@@ -114,10 +123,12 @@ async def fail_outbox(db: AsyncSession, event_id, exc: Exception, settings: Sett
     event.locked_by = None
     if event.attempts >= event.max_attempts:
         event.dead_at = now()
-        logger.error("outbox event moved to dead letter", extra={"event_id": str(event.id)})
+        logger.error(
+            "outbox event moved to dead letter", extra={"event_id": str(event.id)}
+        )
     else:
         delay = backoff_seconds(settings.job_retry_backoff_seconds, event.attempts)
-        event.available_at = now() + timedelta(seconds=delay)
+        event.available_at = func.now() + timedelta(seconds=delay)
         logger.warning("outbox event will retry", extra={"event_id": str(event.id)})
     await db.commit()
 
@@ -185,7 +196,7 @@ async def drain(
         count += 1
     while await run_one_outbox(session_factory, settings, worker_id):
         pass
-    await drain_webhooks(session_factory, settings)
+    await drain_webhooks(session_factory, settings, worker_id)
     return count
 
 
@@ -195,14 +206,18 @@ async def run_forever(settings: Settings, worker_id: str) -> None:
     cache = _build_cache(settings)
     try:
         async with session_factory() as db:
-            recovered_jobs = await recover_stale_jobs(db, settings.worker_stale_after_seconds)
+            recovered_jobs = await recover_stale_jobs(
+                db, settings.worker_stale_after_seconds
+            )
             if recovered_jobs:
                 logger.warning("recovered stale jobs", extra={"count": recovered_jobs})
             recovered_events = await recover_stale_outbox(
                 db, settings.worker_stale_after_seconds
             )
             if recovered_events:
-                logger.warning("recovered stale outbox events", extra={"count": recovered_events})
+                logger.warning(
+                    "recovered stale outbox events", extra={"count": recovered_events}
+                )
         while True:
             processed = await drain(session_factory, settings, worker_id, cache=cache)
             if processed == 0:

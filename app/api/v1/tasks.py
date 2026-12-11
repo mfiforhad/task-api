@@ -45,9 +45,11 @@ from app.services.webhook_delivery import create_deliveries
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
+
 def _safe_cell(value: object) -> str:
     text = "" if value is None else str(value)
-    if text.startswith(("=", "+", "-", "@", "\t", "\r")):
+    stripped = text.lstrip(" \t\r\n")
+    if stripped.startswith(("=", "+", "-", "@")) or text.startswith(("\t", "\r", "\n")):
         return "'" + text
     return text
 
@@ -80,7 +82,9 @@ def _conditions(
         conditions.append(Task.status == status_filter)
     if q:
         pattern = f"%{q}%"
-        conditions.append(or_(Task.title.ilike(pattern), Task.description.ilike(pattern)))
+        conditions.append(
+            or_(Task.title.ilike(pattern), Task.description.ilike(pattern))
+        )
     return conditions
 
 
@@ -102,7 +106,9 @@ async def _offset_page(
     offset: int,
     sort: str,
 ) -> Page[TaskRead]:
-    total = await db.scalar(select(func.count()).select_from(Task).where(*conditions)) or 0
+    total = (
+        await db.scalar(select(func.count()).select_from(Task).where(*conditions)) or 0
+    )
     tasks = (
         await db.scalars(
             select(Task)
@@ -138,7 +144,9 @@ def _decode_cursor(cursor: str) -> tuple[datetime, UUID]:
 
 
 def _request_hash(payload: TaskCreate) -> str:
-    raw = json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    raw = json.dumps(
+        payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
+    )
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -146,7 +154,9 @@ async def _invalidate_stats(request: Request, *owner_ids: UUID | None) -> None:
     if not request.app.state.settings.cache_enabled:
         return
     keys = ["tasks:stats:all"]
-    keys.extend(f"tasks:stats:{owner_id}" for owner_id in owner_ids if owner_id is not None)
+    keys.extend(
+        f"tasks:stats:{owner_id}" for owner_id in owner_ids if owner_id is not None
+    )
     await request.app.state.cache.delete(*keys)
 
 
@@ -252,7 +262,9 @@ async def create_task(
     return task
 
 
-@router.get("", response_model=Page[TaskRead], summary="List tasks with offset pagination")
+@router.get(
+    "", response_model=Page[TaskRead], summary="List tasks with offset pagination"
+)
 async def list_tasks(
     pagination: PaginationDep,
     db: DbSession,
@@ -277,12 +289,16 @@ async def list_tasks(
     )
 
 
-@router.get("/cursor", response_model=CursorPage[TaskRead], summary="List tasks with a cursor")
+@router.get(
+    "/cursor", response_model=CursorPage[TaskRead], summary="List tasks with a cursor"
+)
 async def list_tasks_cursor(
     db: DbSession,
     current_user: CurrentUser,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
-    cursor: Annotated[str | None, Query(description="Opaque cursor from next_cursor")] = None,
+    cursor: Annotated[
+        str | None, Query(description="Opaque cursor from next_cursor")
+    ] = None,
     owner_id: Annotated[UUID | None, Query(description="Filter by owner")] = None,
     status_filter: Annotated[
         TaskStatus | None, Query(alias="status", description="Filter by status")
@@ -328,7 +344,9 @@ async def export_tasks(
         TaskStatus | None, Query(alias="status", description="Filter by status")
     ] = None,
 ) -> StreamingResponse:
-    conditions = _conditions(_effective_owner(current_user, owner_id), status_filter, None)
+    conditions = _conditions(
+        _effective_owner(current_user, owner_id), status_filter, None
+    )
     session_factory = request.app.state.session_factory
 
     async def rows():
@@ -409,7 +427,9 @@ async def bulk_create_tasks(
     current_user: CurrentUser,
 ) -> list[Task]:
     if len(payload.tasks) > settings.max_bulk_tasks:
-        raise PayloadTooLargeError(f"At most {settings.max_bulk_tasks} tasks per request")
+        raise PayloadTooLargeError(
+            f"At most {settings.max_bulk_tasks} tasks per request"
+        )
     owner_id = _effective_owner(current_user, payload.owner_id)
     assert owner_id is not None
     if await db.get(User, owner_id) is None:
@@ -446,7 +466,9 @@ async def import_tasks(
     rate_limit: ImportRateLimit,
 ) -> JobAccepted:
     if len(payload.titles) > settings.max_bulk_tasks:
-        raise PayloadTooLargeError(f"At most {settings.max_bulk_tasks} titles per import")
+        raise PayloadTooLargeError(
+            f"At most {settings.max_bulk_tasks} titles per import"
+        )
     owner_id = _effective_owner(current_user, payload.owner_id)
     assert owner_id is not None
     if await db.get(User, owner_id) is None:
@@ -467,7 +489,9 @@ async def import_tasks(
     )
 
 
-@router.get("/stats", response_model=TaskStats, summary="Task counts by status (cached)")
+@router.get(
+    "/stats", response_model=TaskStats, summary="Task counts by status (cached)"
+)
 async def task_stats(
     request: Request, db: DbSession, current_user: CurrentUser
 ) -> TaskStats:
@@ -535,7 +559,9 @@ async def update_task(
     return task
 
 
-@router.delete("/{task_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Soft-delete a task")
+@router.delete(
+    "/{task_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Soft-delete a task"
+)
 async def delete_task(request: Request, task: TaskDep, db: DbSession) -> Response:
     task.deleted_at = datetime.now(UTC)
     await db.commit()

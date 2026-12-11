@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import CurrentUser, DbSession, SettingsDep
+from app.core.crypto import encrypt_secret
 from app.core.exceptions import BadRequestError, ForbiddenError, NotFoundError
 from app.core.rbac import is_admin
 from app.models import InboundWebhookEvent, WebhookDelivery, WebhookEndpoint
@@ -17,6 +18,7 @@ from app.schemas.webhook import (
     WebhookEndpointCreate,
     WebhookEndpointCreated,
     WebhookEndpointRead,
+    WebhookSecretRotated,
 )
 from app.services.webhook_delivery import (
     SIGNATURE_HEADER,
@@ -43,17 +45,54 @@ async def create_endpoint(
     payload: WebhookEndpointCreate,
     db: DbSession,
     current_user: CurrentUser,
+    settings: SettingsDep,
 ) -> WebhookEndpointCreated:
     assert_safe_url(payload.url)
+    secret = new_secret()
     endpoint = WebhookEndpoint(
-        owner_id=current_user.id, url=payload.url, secret=new_secret(), active=True
+        owner_id=current_user.id,
+        url=payload.url,
+        secret_ciphertext=encrypt_secret(settings, secret),
+        active=True,
     )
     db.add(endpoint)
     await db.commit()
     await db.refresh(endpoint)
-    created = WebhookEndpointCreated.model_validate(endpoint)
-    created.secret = endpoint.secret
-    return created
+    return WebhookEndpointCreated(
+        id=endpoint.id,
+        url=endpoint.url,
+        active=endpoint.active,
+        created_at=endpoint.created_at,
+        secret=secret,
+    )
+
+
+@router.post(
+    "/endpoints/{endpoint_id}/secret",
+    response_model=WebhookSecretRotated,
+    summary="Rotate a webhook signing secret",
+)
+async def rotate_secret(
+    endpoint_id: UUID,
+    db: DbSession,
+    current_user: CurrentUser,
+    settings: SettingsDep,
+) -> WebhookSecretRotated:
+    endpoint = await db.get(WebhookEndpoint, endpoint_id)
+    if endpoint is None:
+        raise NotFoundError("Webhook endpoint not found")
+    _owned(endpoint, current_user)
+    secret = new_secret()
+    expires_at = datetime.now(UTC) + timedelta(
+        seconds=settings.webhook_secret_rotation_grace_seconds
+    )
+    endpoint.previous_secret_ciphertext = endpoint.secret_ciphertext
+    endpoint.previous_secret_expires_at = expires_at
+    endpoint.secret_ciphertext = encrypt_secret(settings, secret)
+    await db.commit()
+    return WebhookSecretRotated(
+        id=endpoint.id, secret=secret, previous_secret_expires_at=expires_at
+    )
 
 
 @router.get(
@@ -120,6 +159,10 @@ async def replay_delivery(
     delivery.dead_at = None
     delivery.delivered_at = None
     delivery.last_error = None
+    delivery.response_status = None
+    delivery.claim_token = None
+    delivery.lease_expires_at = None
+    delivery.last_attempt_at = None
     await db.commit()
     await db.refresh(delivery)
     return delivery

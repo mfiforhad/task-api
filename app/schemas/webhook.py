@@ -29,6 +29,12 @@ class WebhookEndpointCreated(WebhookEndpointRead):
     secret: str
 
 
+class WebhookSecretRotated(BaseModel):
+    id: UUID
+    secret: str
+    previous_secret_expires_at: datetime
+
+
 class WebhookDeliveryRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

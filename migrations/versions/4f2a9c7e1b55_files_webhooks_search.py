@@ -52,6 +52,11 @@ def upgrade() -> None:
         postgresql_ops={"title": "gin_trgm_ops"},
     )
 
+    op.add_column("jobs", sa.Column("import_hash", sa.String(length=64), nullable=True))
+    op.create_unique_constraint(
+        "uq_jobs_owner_import_hash", "jobs", ["owner_id", "import_hash"]
+    )
+
     op.create_table(
         "attachments",
         sa.Column("id", sa.UUID(), nullable=False),
@@ -63,6 +68,8 @@ def upgrade() -> None:
         sa.Column("storage_key", sa.String(length=500), nullable=False),
         sa.Column("checksum_sha256", sa.String(length=64), nullable=False),
         sa.Column("status", sa.String(length=20), nullable=False),
+        sa.Column("validated_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("rejected_reason", sa.String(length=500), nullable=True),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -83,11 +90,43 @@ def upgrade() -> None:
     )
 
     op.create_table(
+        "import_rows",
+        sa.Column("id", sa.UUID(), nullable=False),
+        sa.Column("job_id", sa.UUID(), nullable=False),
+        sa.Column("row_number", sa.Integer(), nullable=False),
+        sa.Column("status", sa.String(length=20), nullable=False),
+        sa.Column("error", sa.Text(), nullable=True),
+        sa.Column("task_id", sa.UUID(), nullable=True),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=False,
+        ),
+        sa.ForeignKeyConstraint(["job_id"], ["jobs.id"], ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(["task_id"], ["tasks.id"], ondelete="SET NULL"),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint("job_id", "row_number", name="uq_import_rows_job_row"),
+    )
+    op.create_index(
+        "ix_import_rows_job_status",
+        "import_rows",
+        ["job_id", "status"],
+        unique=False,
+    )
+
+    op.create_table(
         "webhook_endpoints",
         sa.Column("id", sa.UUID(), nullable=False),
         sa.Column("owner_id", sa.UUID(), nullable=False),
         sa.Column("url", sa.String(length=2048), nullable=False),
-        sa.Column("secret", sa.String(length=64), nullable=False),
+        sa.Column("secret_ciphertext", sa.String(length=1000), nullable=False),
+        sa.Column("previous_secret_ciphertext", sa.String(length=1000), nullable=True),
+        sa.Column(
+            "previous_secret_expires_at",
+            sa.DateTime(timezone=True),
+            nullable=True,
+        ),
         sa.Column("active", sa.Boolean(), nullable=False),
         sa.Column(
             "created_at",
@@ -108,6 +147,9 @@ def upgrade() -> None:
         sa.Column("payload", sa.JSON(), nullable=False),
         sa.Column("status", sa.String(length=20), nullable=False),
         sa.Column("attempts", sa.Integer(), nullable=False),
+        sa.Column("claim_token", sa.UUID(), nullable=True),
+        sa.Column("lease_expires_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("last_attempt_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column(
             "next_attempt_at",
             sa.DateTime(timezone=True),
@@ -133,7 +175,7 @@ def upgrade() -> None:
     op.create_index(
         "ix_webhook_due",
         "webhook_deliveries",
-        ["status", "next_attempt_at"],
+        ["status", "next_attempt_at", "lease_expires_at"],
         unique=False,
     )
 
@@ -160,9 +202,13 @@ def downgrade() -> None:
     op.drop_index("ix_webhook_due", table_name="webhook_deliveries")
     op.drop_table("webhook_deliveries")
     op.drop_table("webhook_endpoints")
+    op.drop_index("ix_import_rows_job_status", table_name="import_rows")
+    op.drop_table("import_rows")
     op.drop_index("ix_attachments_owner_created", table_name="attachments")
     op.drop_index("ix_attachments_task_id", table_name="attachments")
     op.drop_table("attachments")
     op.drop_index("ix_tasks_title_trgm", table_name="tasks")
     op.drop_index("ix_tasks_search_vector", table_name="tasks")
     op.drop_column("tasks", "search_vector")
+    op.drop_constraint("uq_jobs_owner_import_hash", "jobs", type_="unique")
+    op.drop_column("jobs", "import_hash")

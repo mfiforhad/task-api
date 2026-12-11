@@ -3,6 +3,7 @@ from app.models.audit_log import AuditLog
 from app.models.chat import ChatMessage, ChatRoom, ChatRoomMember
 from app.models.comment import Comment
 from app.models.idempotency import IdempotencyRecord
+from app.models.import_row import ImportRow
 from app.models.job import Job
 from app.models.outbox import OutboxEvent
 from app.models.task import Task
@@ -19,6 +20,7 @@ __all__ = [
     "ChatRoomMember",
     "Comment",
     "IdempotencyRecord",
+    "ImportRow",
     "InboundWebhookEvent",
     "Job",
     "OutboxEvent",

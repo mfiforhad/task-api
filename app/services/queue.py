@@ -30,10 +30,12 @@ async def enqueue_job(
     total: int,
     max_attempts: int,
     run_after: datetime | None = None,
+    import_hash: str | None = None,
 ) -> Job:
     job = Job(
         owner_id=owner_id,
         kind=kind,
+        import_hash=import_hash,
         payload=payload,
         total=total,
         max_attempts=max_attempts,

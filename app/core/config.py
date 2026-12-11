@@ -59,9 +59,15 @@ class Settings(BaseSettings):
     integration_max_concurrency: int = 5
     integration_targets: list[IntegrationTarget] = Field(
         default_factory=lambda: [
-            IntegrationTarget(name="payments", url="https://example.test/payments/health"),
-            IntegrationTarget(name="inventory", url="https://example.test/inventory/health"),
-            IntegrationTarget(name="shipping", url="https://example.test/shipping/health"),
+            IntegrationTarget(
+                name="payments", url="https://example.test/payments/health"
+            ),
+            IntegrationTarget(
+                name="inventory", url="https://example.test/inventory/health"
+            ),
+            IntegrationTarget(
+                name="shipping", url="https://example.test/shipping/health"
+            ),
         ]
     )
     storage_backend: StorageBackend = "local"
@@ -84,6 +90,10 @@ class Settings(BaseSettings):
     s3_access_key: str | None = None
     s3_secret_key: SecretStr | None = None
     webhook_timeout_seconds: float = Field(default=5.0, gt=0)
+    webhook_connect_timeout_seconds: float = Field(default=3.0, gt=0)
+    webhook_lease_seconds: int = Field(default=60, gt=0)
+    webhook_secret_encryption_key: SecretStr | None = None
+    webhook_secret_rotation_grace_seconds: int = Field(default=86_400, gt=0)
     webhook_max_attempts: int = Field(default=8, ge=1)
     webhook_backoff_seconds: float = Field(default=2.0, gt=0)
     webhook_signature_tolerance_seconds: int = Field(default=300, gt=0)
@@ -130,7 +140,9 @@ class Settings(BaseSettings):
     def guard_production(self) -> "Settings":
         if self.environment == "production":
             if self.secret_key.get_secret_value() == DEFAULT_DEV_SECRET:
-                raise ValueError("SECRET_KEY must be set to a non-default value in production")
+                raise ValueError(
+                    "SECRET_KEY must be set to a non-default value in production"
+                )
             if self.debug:
                 raise ValueError("DEBUG must be false in production")
             if not self.secure_cookies:

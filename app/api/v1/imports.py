@@ -4,9 +4,10 @@ import uuid
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, File, UploadFile, status
+from fastapi import APIRouter, File, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import (
     CurrentUser,
@@ -17,9 +18,9 @@ from app.api.deps import (
 )
 from app.core.exceptions import BadRequestError, ForbiddenError, NotFoundError
 from app.core.rbac import is_admin
-from app.models import Attachment, Job
+from app.models import Attachment, ImportRow, Job
 from app.schemas.job import JobAccepted
-from app.services.jobs import _rows
+from app.services.jobs import ImportFormatError, _rows
 from app.services.queue import enqueue_job
 
 router = APIRouter(prefix="/imports", tags=["imports"])
@@ -64,7 +65,7 @@ async def create_import(
         .where(
             Job.kind == "csv_import",
             Job.owner_id == current_user.id,
-            Job.payload.op("->>")("import_hash") == stored.checksum,
+            Job.import_hash == stored.checksum,
         )
         .order_by(Job.created_at.desc())
     )
@@ -77,11 +78,19 @@ async def create_import(
         )
 
     total = 0
-    async for _ in _rows(storage, key, filename):
-        total += 1
-        if total > settings.import_max_rows:
-            await storage.delete(key)
-            raise BadRequestError(f"At most {settings.import_max_rows} rows per import")
+    try:
+        async for _ in _rows(storage, key, filename):
+            total += 1
+            if total > settings.import_max_rows:
+                raise BadRequestError(
+                    f"At most {settings.import_max_rows} rows per import"
+                )
+    except ImportFormatError as exc:
+        await storage.delete(key)
+        raise BadRequestError(str(exc)) from exc
+    except BadRequestError:
+        await storage.delete(key)
+        raise
     if total == 0:
         await storage.delete(key)
         raise BadRequestError("File has no data rows")
@@ -97,17 +106,36 @@ async def create_import(
     )
     db.add(attachment)
     await db.flush()
-    job = await enqueue_job(
-        db,
-        kind="csv_import",
-        owner_id=current_user.id,
-        payload={
-            "attachment_id": str(attachment.id),
-            "import_hash": stored.checksum,
-        },
-        total=total,
-        max_attempts=settings.job_max_attempts,
-    )
+    try:
+        job = await enqueue_job(
+            db,
+            kind="csv_import",
+            owner_id=current_user.id,
+            payload={
+                "attachment_id": str(attachment.id),
+                "import_hash": stored.checksum,
+            },
+            total=total,
+            max_attempts=settings.job_max_attempts,
+            import_hash=stored.checksum,
+        )
+    except IntegrityError:
+        await db.rollback()
+        await storage.delete(key)
+        existing = await db.scalar(
+            select(Job).where(
+                Job.kind == "csv_import",
+                Job.owner_id == current_user.id,
+                Job.import_hash == stored.checksum,
+            )
+        )
+        if existing is None:
+            raise
+        return JobAccepted(
+            job_id=existing.id,
+            status=existing.status,
+            status_url=f"/api/v1/jobs/{existing.id}",
+        )
     return JobAccepted(
         job_id=job.id,
         status="queued",
@@ -121,6 +149,7 @@ async def create_import(
 )
 async def import_errors(
     job_id: uuid.UUID,
+    request: Request,
     db: DbSession,
     current_user: CurrentUser,
 ) -> StreamingResponse:
@@ -129,23 +158,30 @@ async def import_errors(
         raise NotFoundError("Import job not found")
     if job.owner_id != current_user.id and not is_admin(current_user.role):
         raise ForbiddenError("You may only access your own import jobs")
-    errors = (job.result or {}).get("errors", [])
 
-    def rows():
+    async def rows():
         buffer = io.StringIO()
         writer = csv.writer(buffer)
         writer.writerow(["row", "error"])
         yield "\ufeff" + buffer.getvalue()
         buffer.seek(0)
         buffer.truncate(0)
-        for error in errors:
-            writer.writerow([error.get("row"), error.get("error")])
-            yield buffer.getvalue()
-            buffer.seek(0)
-            buffer.truncate(0)
+        async with request.app.state.session_factory() as session:
+            result = await session.stream_scalars(
+                select(ImportRow)
+                .where(ImportRow.job_id == job_id, ImportRow.status == "error")
+                .order_by(ImportRow.row_number)
+            )
+            async for error in result:
+                writer.writerow([error.row_number, error.error or "invalid row"])
+                yield buffer.getvalue()
+                buffer.seek(0)
+                buffer.truncate(0)
 
     return StreamingResponse(
         rows(),
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="import-{job_id}-errors.csv"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="import-{job_id}-errors.csv"'
+        },
     )

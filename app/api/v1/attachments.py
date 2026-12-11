@@ -1,8 +1,11 @@
+import logging
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, cast
 from uuid import UUID
 
+import anyio
 from fastapi import APIRouter, File, Form, Request, UploadFile, status
 from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy import select
@@ -15,20 +18,26 @@ from app.schemas.attachment import AttachmentRead, PresignedUpload, PresignReque
 from app.services.storage import (
     S3Storage,
     ensure_upload_type,
+    has_magic,
     matches_magic,
     safe_download_name,
 )
 
 router = APIRouter(prefix="/attachments", tags=["attachments"])
+logger = logging.getLogger("app.attachments")
 
 
-def _read(attachment: Attachment, request: Request, storage: StorageDep) -> AttachmentRead:
+def _read(
+    attachment: Attachment, request: Request, storage: StorageDep
+) -> AttachmentRead:
     read = AttachmentRead.model_validate(attachment)
     read.download_url = storage.download_url(attachment.storage_key, 300)
     return read
 
 
-async def _owned_task(db: DbSession, current_user: CurrentUser, task_id: UUID | None) -> None:
+async def _owned_task(
+    db: DbSession, current_user: CurrentUser, task_id: UUID | None
+) -> None:
     if task_id is None:
         return
     task = await db.get(Task, task_id)
@@ -86,9 +95,15 @@ async def upload_attachment(
         storage_key=key,
         checksum_sha256=stored.checksum,
         status="ready",
+        validated_at=datetime.now(UTC),
     )
     db.add(attachment)
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        await storage.delete(key)
+        raise
     await db.refresh(attachment)
     return _read(attachment, request, storage)
 
@@ -109,6 +124,8 @@ async def presign_upload(
     if not isinstance(storage, S3Storage):
         raise BadRequestError("Presigned uploads require STORAGE_BACKEND=s3")
     ensure_upload_type(payload.content_type, settings.allowed_upload_types)
+    if not has_magic(payload.content_type):
+        raise BadRequestError("Presigned uploads require a binary file type")
     if payload.size_bytes > settings.max_upload_bytes:
         raise BadRequestError("File is too large")
 
@@ -129,7 +146,9 @@ async def presign_upload(
     return PresignedUpload(
         attachment_id=attachment.id,
         key=key,
-        upload_url=storage.upload_url(key, payload.content_type, settings.presign_expiry_seconds),
+        upload_url=storage.upload_url(
+            key, payload.content_type, settings.presign_expiry_seconds
+        ),
         expires_in=settings.presign_expiry_seconds,
     )
 
@@ -146,25 +165,54 @@ async def complete_upload(
     storage: StorageDep,
     current_user: CurrentUser,
 ) -> AttachmentRead:
-    attachment = await db.get(Attachment, attachment_id)
+    attachment = await db.scalar(
+        select(Attachment).where(Attachment.id == attachment_id).with_for_update()
+    )
     if attachment is None:
         raise NotFoundError("Attachment not found")
     if attachment.owner_id != current_user.id and not is_admin(current_user.role):
         raise NotFoundError("Attachment not found")
     if attachment.status == "ready":
         return _read(attachment, request, storage)
+    if attachment.status == "rejected":
+        raise BadRequestError(attachment.rejected_reason or "Upload was rejected")
 
     try:
-        info = cast(S3Storage, storage).head(attachment.storage_key)
+        s3_storage = cast(S3Storage, storage)
+        info = await anyio.to_thread.run_sync(
+            s3_storage.head, attachment.storage_key
+        )
+        head = await storage.read_prefix(attachment.storage_key, 32)
     except Exception as exc:
         raise BadRequestError("Uploaded object was not found") from exc
+
     size = int(info["ContentLength"])
-    if size > attachment.size_bytes:
-        raise BadRequestError("Uploaded object is larger than declared")
-    if info.get("ContentType") != attachment.content_type:
-        raise BadRequestError("Uploaded object type does not match")
+    reason: str | None = None
+    if size != attachment.size_bytes:
+        reason = "Uploaded object size does not match the declared size"
+    elif info.get("ContentType") != attachment.content_type:
+        reason = "Uploaded object type does not match"
+    elif not has_magic(attachment.content_type):
+        reason = "Presigned uploads require a binary file type"
+    elif not matches_magic(attachment.content_type, head):
+        reason = "Uploaded object content does not match its declared type"
+    if reason is not None:
+        try:
+            await storage.delete(attachment.storage_key)
+        except Exception as exc:  # noqa: BLE001 - cleanup must not mask rejection
+            logger.warning(
+                "failed to delete rejected upload",
+                extra={"key": attachment.storage_key, "error": str(exc)},
+            )
+        attachment.status = "rejected"
+        attachment.rejected_reason = reason
+        attachment.validated_at = datetime.now(UTC)
+        await db.commit()
+        raise BadRequestError(reason)
+
     attachment.size_bytes = size
     attachment.status = "ready"
+    attachment.validated_at = datetime.now(UTC)
     await db.commit()
     await db.refresh(attachment)
     return _read(attachment, request, storage)
@@ -180,8 +228,12 @@ async def download_by_key(
     storage: StorageDep,
     current_user: CurrentUser,
 ):
-    attachment = await db.scalar(select(Attachment).where(Attachment.storage_key == key))
+    attachment = await db.scalar(
+        select(Attachment).where(Attachment.storage_key == key)
+    )
     if attachment is None:
+        raise NotFoundError("Attachment not found")
+    if attachment.status != "ready":
         raise NotFoundError("Attachment not found")
     if attachment.owner_id != current_user.id and not is_admin(current_user.role):
         raise NotFoundError("Attachment not found")

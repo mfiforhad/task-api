@@ -4,6 +4,7 @@ import os
 import tempfile
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -18,6 +19,10 @@ MAGIC = {
     "application/pdf": (b"%PDF-",),
     "image/webp": (b"RIFF",),
 }
+
+
+def has_magic(content_type: str | None) -> bool:
+    return content_type in MAGIC
 
 
 def matches_magic(content_type: str | None, head: bytes) -> bool:
@@ -49,6 +54,14 @@ class Storage(Protocol):
     def iter_lines(self, key: str) -> AsyncIterator[str]: ...
 
     async def delete(self, key: str) -> None: ...
+
+    async def read_prefix(self, key: str, size: int) -> bytes: ...
+
+    async def checksum(self, key: str) -> str: ...
+
+    async def list_keys(self, prefix: str = "") -> list[str]: ...
+
+    async def modified_at(self, key: str) -> "datetime": ...
 
     def download_url(self, key: str, expires_in: int) -> str: ...
 
@@ -116,6 +129,37 @@ class LocalStorage:
 
     async def delete(self, key: str) -> None:
         await anyio.to_thread.run_sync((self.root / key).unlink, True)
+
+    async def read_prefix(self, key: str, size: int) -> bytes:
+        path = self.root / key
+        if not path.is_file():
+            raise FileNotFoundError(key)
+        with path.open("rb") as handle:
+            return await anyio.to_thread.run_sync(handle.read, size)
+
+    async def checksum(self, key: str) -> str:
+        digest = hashlib.sha256()
+        async for chunk in self.open(key):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+    async def modified_at(self, key: str) -> datetime:
+        path = self.root / key
+        stat = await anyio.to_thread.run_sync(path.stat)
+        return datetime.fromtimestamp(stat.st_mtime, UTC)
+
+    async def list_keys(self, prefix: str = "") -> list[str]:
+        def scan() -> list[str]:
+            base = self.root / prefix
+            if not base.exists():
+                return []
+            return sorted(
+                str(path.relative_to(self.root)).replace(os.sep, "/")
+                for path in base.rglob("*")
+                if path.is_file()
+            )
+
+        return await anyio.to_thread.run_sync(scan)
 
     def download_url(self, key: str, expires_in: int) -> str:
         return f"/api/v1/attachments/by-key/{key}"
@@ -188,6 +232,43 @@ class S3Storage:
         await anyio.to_thread.run_sync(
             lambda: self.client.delete_object(Bucket=self.bucket, Key=key)
         )
+
+    async def read_prefix(self, key: str, size: int) -> bytes:
+        def read() -> bytes:
+            response = self.client.get_object(
+                Bucket=self.bucket, Key=key, Range=f"bytes=0-{size - 1}"
+            )
+            return cast(bytes, response["Body"].read())
+
+        return await anyio.to_thread.run_sync(read)
+
+    async def checksum(self, key: str) -> str:
+        digest = hashlib.sha256()
+        async for chunk in self.open(key):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+    async def modified_at(self, key: str) -> datetime:
+        info = await anyio.to_thread.run_sync(
+            lambda: self.client.head_object(Bucket=self.bucket, Key=key)
+        )
+        return cast(datetime, info["LastModified"])
+
+    async def list_keys(self, prefix: str = "") -> list[str]:
+        def scan() -> list[str]:
+            keys: list[str] = []
+            token: str | None = None
+            while True:
+                kwargs = {"Bucket": self.bucket, "Prefix": prefix}
+                if token:
+                    kwargs["ContinuationToken"] = token
+                response = self.client.list_objects_v2(**kwargs)
+                keys.extend(item["Key"] for item in response.get("Contents", []))
+                if not response.get("IsTruncated"):
+                    return keys
+                token = response.get("NextContinuationToken")
+
+        return await anyio.to_thread.run_sync(scan)
 
     def upload_url(self, key: str, content_type: str, expires_in: int) -> str:
         return self.client.generate_presigned_url(
