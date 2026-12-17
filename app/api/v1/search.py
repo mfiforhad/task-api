@@ -28,7 +28,9 @@ async def search_tasks(
         raise BadRequestError("Search query cannot be blank")
     owner_id = None if is_admin(current_user.role) else current_user.id
 
-    rows = (await db.execute(build_search(query_text, owner_id=owner_id, limit=limit))).all()
+    rows = (
+        await db.execute(build_search(query_text, owner_id=owner_id, limit=limit))
+    ).all()
     if rows:
         return [
             SearchHit(
@@ -42,7 +44,9 @@ async def search_tasks(
         ]
 
     await db.execute(text("SET LOCAL pg_trgm.similarity_threshold = 0.2"))
-    fuzzy = (await db.execute(build_fuzzy(query_text, owner_id=owner_id, limit=limit))).all()
+    fuzzy = (
+        await db.execute(build_fuzzy(query_text, owner_id=owner_id, limit=limit))
+    ).all()
     return [
         SearchHit(
             id=task.id,

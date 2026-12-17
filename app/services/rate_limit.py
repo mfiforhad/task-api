@@ -36,7 +36,10 @@ class RedisRateLimiter:
             ttl = await self._client.ttl(redis_key)
             return max(1, ttl)
         except RedisError:
-            logger.warning("redis rate limiter unavailable; using in-process fallback", exc_info=True)
+            logger.warning(
+                "redis rate limiter unavailable; using in-process fallback",
+                exc_info=True,
+            )
             return await self._fallback.hit(key, limit, window_seconds)
 
     async def reset(self) -> None:

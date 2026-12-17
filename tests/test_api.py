@@ -110,7 +110,9 @@ def test_patch_task_rejects_extra_fields(client: TestClient, user: dict) -> None
         json={"owner_id": user["id"], "title": "Draft"},
     ).json()
 
-    bad = client.patch(f"/api/v1/tasks/{created['id']}", json={"owner_id": str(uuid4())})
+    bad = client.patch(
+        f"/api/v1/tasks/{created['id']}", json={"owner_id": str(uuid4())}
+    )
     good = client.patch(
         f"/api/v1/tasks/{created['id']}",
         json={"status": "done", "description": "Finished"},

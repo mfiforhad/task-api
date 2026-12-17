@@ -25,6 +25,7 @@ def clean_request_id(value: str | None) -> str:
         return value
     return str(uuid.uuid4())
 
+
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",

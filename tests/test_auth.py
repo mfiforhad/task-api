@@ -47,10 +47,14 @@ def verify(client: TestClient, token: str):
 
 
 def login(client: TestClient, email: str, password: str = PASSWORD):
-    return client.post("/api/v1/auth/login", json={"email": email, "password": password})
+    return client.post(
+        "/api/v1/auth/login", json={"email": email, "password": password}
+    )
 
 
-def register_verified(client: TestClient, outbox: list[dict[str, str]], email: str) -> None:
+def register_verified(
+    client: TestClient, outbox: list[dict[str, str]], email: str
+) -> None:
     register(client, outbox, email)
     verification = extract_token(outbox[-1]["body"])
     assert verify(client, verification).status_code == 200
@@ -83,6 +87,23 @@ def test_register_returns_unverified_user_and_sends_email(
     assert "token=" in outbox[-1]["body"]
 
 
+@pytest.mark.parametrize("field", ["display_name", "full_name"])
+def test_register_rejects_nul_bytes_in_profile_text(
+    client: TestClient, field: str
+) -> None:
+    payload = {
+        "email": "nul@example.com",
+        "display_name": "Ada",
+        "password": PASSWORD,
+    }
+    payload[field] = "Ada\x00Lovelace"
+
+    response = client.post("/api/v1/auth/register", json=payload)
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "validation_error"
+
+
 def test_login_requires_verified_email(
     client: TestClient, outbox: list[dict[str, str]]
 ) -> None:
@@ -108,7 +129,9 @@ def test_verification_token_is_single_use(
     assert login(client, "ada@example.com").status_code == 200
 
 
-def test_me_returns_current_user(client: TestClient, outbox: list[dict[str, str]]) -> None:
+def test_me_returns_current_user(
+    client: TestClient, outbox: list[dict[str, str]]
+) -> None:
     register_verified(client, outbox, "ada@example.com")
     token = login(client, "ada@example.com").json()["access_token"]
 
@@ -138,7 +161,9 @@ def test_bad_password_is_401_and_locks_after_repeated_failures(
 
 def test_login_rate_limit_returns_429(client: TestClient) -> None:
     for _ in range(10):
-        assert login(client, "nobody@example.com", "wrong-password-1").status_code == 401
+        assert (
+            login(client, "nobody@example.com", "wrong-password-1").status_code == 401
+        )
 
     limited = login(client, "nobody@example.com", "wrong-password-1")
 
@@ -278,7 +303,9 @@ def test_forgot_password_does_not_reveal_accounts(
     assert outbox == []
 
 
-def test_security_headers_are_present(client: TestClient, outbox: list[dict[str, str]]) -> None:
+def test_security_headers_are_present(
+    client: TestClient, outbox: list[dict[str, str]]
+) -> None:
     response = client.post(
         "/api/v1/auth/forgot-password", json={"email": "ada@example.com"}
     )

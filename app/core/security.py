@@ -73,7 +73,9 @@ def _claims(
     return payload
 
 
-def create_access_token(user_id: str, role: str, settings: Settings) -> tuple[str, datetime]:
+def create_access_token(
+    user_id: str, role: str, settings: Settings
+) -> tuple[str, datetime]:
     now = datetime.now(UTC)
     expires_at = now + timedelta(minutes=settings.access_token_minutes)
     jti = secrets.token_urlsafe(16)

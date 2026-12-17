@@ -76,10 +76,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "name": "chat",
                 "description": "Chat rooms, history, presence, WebSockets, and SSE.",
             },
-            {"name": "attachments", "description": "Uploads, object storage, and downloads."},
-            {"name": "imports", "description": "CSV and Excel imports with error reports."},
-            {"name": "search", "description": "PostgreSQL full-text and trigram search."},
-            {"name": "webhooks", "description": "Outgoing endpoints and signed inbound callbacks."},
+            {
+                "name": "attachments",
+                "description": "Uploads, object storage, and downloads.",
+            },
+            {
+                "name": "imports",
+                "description": "CSV and Excel imports with error reports.",
+            },
+            {
+                "name": "search",
+                "description": "PostgreSQL full-text and trigram search.",
+            },
+            {
+                "name": "webhooks",
+                "description": "Outgoing endpoints and signed inbound callbacks.",
+            },
         ],
     )
 

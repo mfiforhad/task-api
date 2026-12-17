@@ -27,9 +27,21 @@ dependencies = [
 dev = [
     "fakeredis>=2.30",
     "httpx>=0.29.0",
+    "hypothesis>=6.177.1",
     "mypy>=2.4.1",
+    "pre-commit>=4.7.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "pytest-mock>=3.17.0",
+    "pytest-playwright>=0.10.0",
     "ruff>=0.17.6",
+    "schemathesis>=4.36.3",
+]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers"
+testpaths = ["tests"]
+markers = [
+    "e2e: browser tests; excluded from the fast run",
+    "slow: takes more than two seconds",
 ]

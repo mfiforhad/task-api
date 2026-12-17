@@ -357,7 +357,8 @@ async def chat_websocket(
         tasks = [task for task in (sender_task, heartbeat_task) if task is not None]
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.wait(tasks, timeout=1.0)
         try:
             await pubsub.unsubscribe()
             await pubsub.aclose()

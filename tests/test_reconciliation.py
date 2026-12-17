@@ -64,9 +64,7 @@ def test_reconcile_deletes_old_orphans_and_marks_missing(
 
     async def run() -> dict[str, int]:
         async with app.state.session_factory() as db:
-            result = await reconcile_storage(
-                db, storage, older_than_seconds=60
-            )
+            result = await reconcile_storage(db, storage, older_than_seconds=60)
             attachment = await db.get(Attachment, attachment_id)
             assert attachment is not None
             assert attachment.status == "missing"

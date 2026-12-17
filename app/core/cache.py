@@ -52,7 +52,9 @@ class Cache:
         try:
             await self._client.delete(*keys)
         except RedisError:
-            logger.warning("cache delete failed", extra={"keys": list(keys)}, exc_info=True)
+            logger.warning(
+                "cache delete failed", extra={"keys": list(keys)}, exc_info=True
+            )
 
     async def close(self) -> None:
         try:

@@ -366,9 +366,7 @@ def _schedule_retry(
         if retry_after is not None
         else _retry_delay(settings, delivery.attempts)
     )
-    delivery.next_attempt_at = datetime.now(UTC) + timedelta(
-        seconds=delay
-    )
+    delivery.next_attempt_at = datetime.now(UTC) + timedelta(seconds=delay)
 
 
 async def _record_result(
@@ -408,9 +406,7 @@ async def _record_result(
             delivery.dead_at = datetime.now(UTC)
             delivery.last_error = (error or "delivery failed")[:1000]
         else:
-            _schedule_retry(
-                delivery, settings, error or "delivery failed", retry_after
-            )
+            _schedule_retry(delivery, settings, error or "delivery failed", retry_after)
         await db.commit()
         return True
 

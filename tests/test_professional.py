@@ -60,7 +60,11 @@ def test_cursor_pagination_has_no_duplicates(client: TestClient, user: dict) -> 
 
     second = client.get(
         "/api/v1/tasks/cursor",
-        params={"owner_id": user["id"], "limit": 2, "cursor": first_body["next_cursor"]},
+        params={
+            "owner_id": user["id"],
+            "limit": 2,
+            "cursor": first_body["next_cursor"],
+        },
     )
     assert second.status_code == 200
     second_body = second.json()
@@ -88,7 +92,9 @@ def test_idempotency_key_replays_same_task(client: TestClient, user: dict) -> No
     assert listed.json()["total"] == 1
 
 
-def test_idempotency_key_rejects_different_payload(client: TestClient, user: dict) -> None:
+def test_idempotency_key_rejects_different_payload(
+    client: TestClient, user: dict
+) -> None:
     headers = {"Idempotency-Key": "create-task-0002"}
     first = client.post(
         "/api/v1/tasks",

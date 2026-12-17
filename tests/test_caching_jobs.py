@@ -12,9 +12,7 @@ from app.services.queue import claim_outbox
 from app.worker import drain
 
 
-def test_stats_are_cached_and_writes_invalidate(
-    client: TestClient, user: dict
-) -> None:
+def test_stats_are_cached_and_writes_invalidate(client: TestClient, user: dict) -> None:
     async def seed_cache() -> None:
         await app.state.cache.set_json(
             "tasks:stats:all",
@@ -37,9 +35,7 @@ def test_stats_are_cached_and_writes_invalidate(
     assert fresh.json()["by_status"] == {"todo": 1}
 
 
-def test_import_resumes_from_recorded_progress(
-    client: TestClient, user: dict
-) -> None:
+def test_import_resumes_from_recorded_progress(client: TestClient, user: dict) -> None:
     async def seed() -> str:
         async with app.state.session_factory() as db:
             job = Job(
@@ -57,7 +53,10 @@ def test_import_resumes_from_recorded_progress(
             return str(job.id)
 
     job_id = asyncio.run(seed())
-    assert asyncio.run(drain(app.state.session_factory, get_settings(), "resume-worker")) == 1
+    assert (
+        asyncio.run(drain(app.state.session_factory, get_settings(), "resume-worker"))
+        == 1
+    )
 
     response = client.get(f"/api/v1/jobs/{job_id}")
     body = response.json()
@@ -70,9 +69,7 @@ def test_import_resumes_from_recorded_progress(
     assert sorted(item["title"] for item in tasks["items"]) == ["One", "Three", "Two"]
 
 
-def test_failed_job_goes_to_dead_letter(
-    client: TestClient, user: dict
-) -> None:
+def test_failed_job_goes_to_dead_letter(client: TestClient, user: dict) -> None:
     async def seed() -> str:
         async with app.state.session_factory() as db:
             job = Job(

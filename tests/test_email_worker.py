@@ -9,7 +9,11 @@ from app.core.email import render_email
 def test_email_templates_render_text_and_html() -> None:
     text, html = render_email(
         "action",
-        {"display_name": "Ada", "action": "Verify", "link": "https://example.test/x?token=abc"},
+        {
+            "display_name": "Ada",
+            "action": "Verify",
+            "link": "https://example.test/x?token=abc",
+        },
     )
     assert "Hi Ada" in text
     assert "https://example.test/x?token=abc" in text
@@ -20,7 +24,9 @@ def test_registration_email_is_delivered_by_the_worker(
     client: TestClient, run_worker, monkeypatch
 ) -> None:
     app = cast(FastAPI, client.app)
-    app.state.settings = app.state.settings.model_copy(update={"email_via_worker": True})
+    app.state.settings = app.state.settings.model_copy(
+        update={"email_via_worker": True}
+    )
     sent: list[dict] = []
 
     def fake_send(settings, to, subject, body, html_body=None):

@@ -5,7 +5,9 @@ def _admin_id(client: TestClient) -> str:
     return client.get("/api/v1/auth/me").json()["id"]
 
 
-def _task(client: TestClient, owner_id: str, title: str, description: str | None = None):
+def _task(
+    client: TestClient, owner_id: str, title: str, description: str | None = None
+):
     response = client.post(
         "/api/v1/tasks",
         json={"owner_id": owner_id, "title": title, "description": description},

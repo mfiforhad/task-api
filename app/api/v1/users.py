@@ -44,7 +44,9 @@ async def create_user(payload: UserCreate, db: DbSession, admin: AdminUser) -> U
 
 
 @router.get("", response_model=Page[UserRead], summary="List users (admin only)")
-async def list_users(pagination: PaginationDep, db: DbSession, admin: AdminUser) -> Page[UserRead]:
+async def list_users(
+    pagination: PaginationDep, db: DbSession, admin: AdminUser
+) -> Page[UserRead]:
     total = await db.scalar(select(func.count()).select_from(User)) or 0
     users = (
         await db.scalars(

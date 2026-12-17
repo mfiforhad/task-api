@@ -20,6 +20,13 @@ class RegisterRequest(BaseModel):
             raise ValueError("display_name cannot be blank")
         return value
 
+    @field_validator("display_name", "full_name")
+    @classmethod
+    def text_must_not_contain_nul(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("must not contain NUL characters")
+        return value
+
     @field_validator("password")
     @classmethod
     def password_must_have_letters_and_numbers(cls, value: str) -> str:

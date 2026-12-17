@@ -28,7 +28,9 @@ def build_search(
     return stmt
 
 
-def build_fuzzy(q: str, *, owner_id: UUID | None = None, limit: int = 20) -> Select[Any]:
+def build_fuzzy(
+    q: str, *, owner_id: UUID | None = None, limit: int = 20
+) -> Select[Any]:
     rank = func.similarity(Task.title, q).label("rank")
     stmt = (
         select(Task, rank, Task.title.label("snippet"))

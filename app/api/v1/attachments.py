@@ -179,9 +179,7 @@ async def complete_upload(
 
     try:
         s3_storage = cast(S3Storage, storage)
-        info = await anyio.to_thread.run_sync(
-            s3_storage.head, attachment.storage_key
-        )
+        info = await anyio.to_thread.run_sync(s3_storage.head, attachment.storage_key)
         head = await storage.read_prefix(attachment.storage_key, 32)
     except Exception as exc:
         raise BadRequestError("Uploaded object was not found") from exc
