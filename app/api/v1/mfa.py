@@ -8,7 +8,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import DbSession, RecentReauthenticatedUser, SettingsDep
 from app.api.v1.auth import _set_refresh_cookie, _store_refresh_token, _token_response
-from app.core.exceptions import BadRequestError, ConflictError, TooManyRequestsError, UnauthorizedError
+from app.core.exceptions import ConflictError, TooManyRequestsError, UnauthorizedError
 from app.core.mfa import (
     decrypt_totp_secret,
     encrypt_totp_secret,
