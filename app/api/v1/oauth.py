@@ -1,0 +1,345 @@
+from __future__ import annotations
+
+import secrets
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urlencode, urlsplit
+from uuid import UUID
+
+import httpx
+import jwt
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import RedirectResponse
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from starlette.concurrency import run_in_threadpool
+
+from app.api.deps import DbSession, HttpClient, RecentReauthenticatedUser, SettingsDep
+from app.api.v1.auth import _set_refresh_cookie, _store_refresh_token, _token_response
+from app.core.config import Settings
+from app.core.exceptions import ConflictError, TooManyRequestsError, UnauthorizedError
+from app.core.mfa import decrypt_code_verifier, encrypt_code_verifier
+from app.core.rate_limit import login_limiter
+from app.core.security import create_access_token, hash_password, hash_token
+from app.models import OAuthState, User
+from app.schemas.auth import MessageResponse, TokenResponse
+from app.services.audit import record_audit
+
+router = APIRouter(prefix="/auth/oauth", tags=["auth"])
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _oidc_configured(settings: Settings) -> tuple[str, str, str, str]:
+    if not all((
+        settings.oidc_issuer,
+        settings.oidc_client_id,
+        settings.oidc_client_secret,
+        settings.oidc_redirect_uri,
+    )):
+        raise HTTPException(status_code=503, detail="OIDC login is not configured")
+    return (
+        settings.oidc_issuer.rstrip("/"),
+        settings.oidc_client_id,
+        settings.oidc_client_secret.get_secret_value(),
+        settings.oidc_redirect_uri,
+    )
+
+
+async def _discovery(http: httpx.AsyncClient, issuer: str, settings: Settings) -> dict:
+    discovery_url = f"{issuer}/.well-known/openid-configuration"
+    try:
+        response = await http.get(discovery_url)
+        response.raise_for_status()
+        metadata = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="OIDC discovery failed") from exc
+
+    if metadata.get("issuer", "").rstrip("/") != issuer:
+        raise UnauthorizedError("OIDC discovery issuer does not match configuration")
+
+    for field in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
+        endpoint = metadata.get(field)
+        parsed = urlsplit(endpoint or "")
+        if parsed.scheme not in ({"https"} if settings.environment == "production" else {"https", "http"}) or not parsed.netloc:
+            raise UnauthorizedError("OIDC discovery contains an unsafe endpoint")
+    return metadata
+
+
+def _pkce_challenge(verifier: str) -> str:
+    import base64
+    import hashlib
+
+    return base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode("ascii")).digest()
+    ).decode("ascii").rstrip("=")
+
+
+async def _start_authorization(
+    *,
+    request: Request,
+    db: DbSession,
+    settings: Settings,
+    http: httpx.AsyncClient,
+    link_user_id: UUID | None,
+) -> RedirectResponse:
+    issuer, client_id, _, redirect_uri = _oidc_configured(settings)
+    ip = request.client.host if request.client else "unknown"
+    retry_after = await login_limiter.hit(
+        f"oauth:start:{ip}:{link_user_id or 'login'}", 10, window_seconds=60
+    )
+    if retry_after is not None:
+        raise TooManyRequestsError(
+            "Too many OAuth attempts. Try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    metadata = await _discovery(http, issuer, settings)
+    state = secrets.token_urlsafe(32)
+    nonce = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(48)
+    db.add(
+        OAuthState(
+            user_id=link_user_id,
+            state_hash=hash_token(state),
+            nonce=nonce,
+            code_verifier_ciphertext=encrypt_code_verifier(verifier, settings),
+            expires_at=_now() + timedelta(seconds=settings.oauth_state_ttl_seconds),
+        )
+    )
+    if link_user_id is not None:
+        user = await db.get(User, link_user_id)
+        if user is None or user.reauthenticated_at is None:
+            raise UnauthorizedError("Recent re-authentication is required")
+        # Consume the five-minute proof when starting the provider flow.
+        user.reauthenticated_at = None
+    await db.commit()
+
+    query = urlencode(
+        {
+            "client_id": client_id,
+            "response_type": "code",
+            "redirect_uri": redirect_uri,
+            "scope": "openid email profile",
+            "state": state,
+            "nonce": nonce,
+            "code_challenge": _pkce_challenge(verifier),
+            "code_challenge_method": "S256",
+        }
+    )
+    return RedirectResponse(f"{metadata['authorization_endpoint']}?{query}", status_code=302)
+
+
+@router.get("/login", include_in_schema=True)
+async def oauth_login(
+    request: Request,
+    db: DbSession,
+    settings: SettingsDep,
+    http: HttpClient,
+) -> RedirectResponse:
+    return await _start_authorization(
+        request=request, db=db, settings=settings, http=http, link_user_id=None
+    )
+
+
+@router.post("/link", include_in_schema=True)
+async def oauth_link(
+    request: Request,
+    current_user: RecentReauthenticatedUser,
+    db: DbSession,
+    settings: SettingsDep,
+    http: HttpClient,
+) -> RedirectResponse:
+    return await _start_authorization(
+        request=request,
+        db=db,
+        settings=settings,
+        http=http,
+        link_user_id=current_user.id,
+    )
+
+
+async def _exchange_code(
+    http: httpx.AsyncClient,
+    metadata: dict,
+    *,
+    code: str,
+    redirect_uri: str,
+    client_id: str,
+    client_secret: str,
+    verifier: str,
+) -> str:
+    try:
+        response = await http.post(
+            metadata["token_endpoint"],
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
+            },
+            auth=(client_id, client_secret),
+            headers={"Accept": "application/json"},
+        )
+        response.raise_for_status()
+        id_token = response.json().get("id_token")
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="OIDC token exchange failed") from exc
+    if not isinstance(id_token, str) or not id_token:
+        raise UnauthorizedError("OIDC provider did not return an ID token")
+    return id_token
+
+
+async def _validate_id_token(
+    http: httpx.AsyncClient,
+    metadata: dict,
+    id_token: str,
+    *,
+    issuer: str,
+    client_id: str,
+    expected_nonce: str,
+) -> dict:
+    try:
+        header = jwt.get_unverified_header(id_token)
+        if header.get("alg") != "RS256" or not header.get("kid"):
+            raise UnauthorizedError("Unsupported OIDC signing algorithm")
+        response = await http.get(metadata["jwks_uri"])
+        response.raise_for_status()
+        jwks = response.json().get("keys", [])
+        jwk = next((item for item in jwks if item.get("kid") == header["kid"]), None)
+        if jwk is None:
+            raise UnauthorizedError("OIDC signing key was not found")
+        key = jwt.PyJWK.from_dict(jwk, algorithm="RS256").key
+        claims = jwt.decode(
+            id_token,
+            key,
+            algorithms=["RS256"],
+            audience=client_id,
+            issuer=issuer,
+            options={"require": ["exp", "iat", "sub", "iss", "aud", "nonce"]},
+            leeway=60,
+        )
+    except (jwt.InvalidTokenError, httpx.HTTPError, ValueError, StopIteration) as exc:
+        raise UnauthorizedError("OIDC ID token is invalid") from exc
+
+    if claims.get("nonce") != expected_nonce or not claims.get("sub"):
+        raise UnauthorizedError("OIDC nonce or subject is invalid")
+    return claims
+
+
+@router.get(
+    "/callback",
+    response_model=TokenResponse | MessageResponse,
+    include_in_schema=True,
+)
+async def oauth_callback(
+    code: str = Query(min_length=1, max_length=2048),
+    state: str = Query(min_length=20, max_length=256),
+    request: Request = None,
+    response: Response = None,
+    db: DbSession = None,
+    settings: SettingsDep = None,
+    http: HttpClient = None,
+) -> TokenResponse | MessageResponse:
+    issuer, client_id, client_secret, redirect_uri = _oidc_configured(settings)
+    state_row = await db.scalar(
+        select(OAuthState)
+        .where(
+            OAuthState.state_hash == hash_token(state),
+            OAuthState.consumed_at.is_(None),
+            OAuthState.expires_at > _now(),
+        )
+        .with_for_update()
+    )
+    if state_row is None:
+        raise UnauthorizedError("OAuth state is invalid, expired, or already used")
+
+    state_row.consumed_at = _now()
+    nonce = state_row.nonce
+    link_user_id = state_row.user_id
+    verifier = decrypt_code_verifier(state_row.code_verifier_ciphertext, settings)
+    await db.commit()
+
+    metadata = await _discovery(http, issuer, settings)
+    raw_id_token = await _exchange_code(
+        http,
+        metadata,
+        code=code,
+        redirect_uri=redirect_uri,
+        client_id=client_id,
+        client_secret=client_secret,
+        verifier=verifier,
+    )
+    claims = await _validate_id_token(
+        http,
+        metadata,
+        raw_id_token,
+        issuer=issuer,
+        client_id=client_id,
+        expected_nonce=nonce,
+    )
+    subject = claims["sub"]
+    linked = await db.scalar(
+        select(User).where(User.oauth_issuer == issuer, User.oauth_subject == subject)
+    )
+
+    if link_user_id is not None:
+        target = await db.get(User, link_user_id)
+        if target is None or not target.is_active:
+            raise UnauthorizedError("Account is not available")
+        if linked is not None and linked.id != target.id:
+            raise ConflictError("Provider identity is already linked to another account")
+        if target.oauth_issuer is not None and (
+            target.oauth_issuer != issuer or target.oauth_subject != subject
+        ):
+            raise ConflictError("This account already has a different provider identity")
+        target.oauth_issuer = issuer
+        target.oauth_subject = subject
+        target.reauthenticated_at = None
+        record_audit(
+            db, action="oauth.account_link", outcome="success", user_id=target.id, request=request
+        )
+        await db.commit()
+        return MessageResponse(message="External identity linked.")
+
+    if linked is None:
+        email = claims.get("email")
+        if not isinstance(email, str) or claims.get("email_verified") is not True:
+            raise UnauthorizedError("A verified provider email is required for new accounts")
+        email_owner = await db.scalar(
+            select(User).where(func.lower(User.email) == email.lower())
+        )
+        if email_owner is not None:
+            raise ConflictError(
+                "An account with this email exists. Sign in locally, re-authenticate, and use the account-linking flow."
+            )
+        linked = User(
+            email=email,
+            display_name=claims.get("name") or email.split("@", maxsplit=1)[0],
+            hashed_password=await run_in_threadpool(hash_password, secrets.token_urlsafe(48)),
+            role="member",
+            is_verified=True,
+            is_active=True,
+            oauth_issuer=issuer,
+            oauth_subject=subject,
+        )
+        db.add(linked)
+        try:
+            await db.flush()
+        except IntegrityError:
+            await db.rollback()
+            raise ConflictError("Provider identity or email is already registered") from None
+    elif not linked.is_active or not linked.is_verified:
+        raise UnauthorizedError("Account is not available")
+
+    access_token, _ = create_access_token(str(linked.id), linked.role, settings)
+    refresh_token = _store_refresh_token(
+        db, user=linked, settings=settings, request=request
+    )
+    record_audit(
+        db, action="auth.login", outcome="success_oidc", user_id=linked.id, request=request
+    )
+    await db.commit()
+    _set_refresh_cookie(response, refresh_token, settings)
+    return _token_response(linked, access_token, settings)
