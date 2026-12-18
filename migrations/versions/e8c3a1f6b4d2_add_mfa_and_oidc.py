@@ -55,6 +55,7 @@ def upgrade() -> None:
         sa.UniqueConstraint("token_jti"),
     )
     op.create_index("ix_mfa_challenges_user_id", "mfa_challenges", ["user_id"])
+    op.create_index("ix_mfa_challenges_expires_at", "mfa_challenges", ["expires_at"])
 
     op.create_table(
         "oauth_states",
@@ -78,6 +79,7 @@ def downgrade() -> None:
     op.drop_index("ix_oauth_states_expires_at", table_name="oauth_states")
     op.drop_index("ix_oauth_states_user_id", table_name="oauth_states")
     op.drop_table("oauth_states")
+    op.drop_index("ix_mfa_challenges_expires_at", table_name="mfa_challenges")
     op.drop_index("ix_mfa_challenges_user_id", table_name="mfa_challenges")
     op.drop_table("mfa_challenges")
     op.drop_index("ix_mfa_recovery_codes_user_id", table_name="mfa_recovery_codes")
