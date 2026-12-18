@@ -32,7 +32,11 @@ from app.models import MfaRecoveryCode, RefreshToken, User
 from app.schemas.auth import MessageResponse, TokenResponse
 from app.schemas.mfa import MfaEnableRequest, MfaSetupResponse, MfaVerifyRequest
 from app.services.audit import record_audit
-from app.services.mfa import consume_mfa_challenge, consume_recovery_code, consume_totp_step
+from app.services.mfa import (
+    consume_mfa_challenge,
+    consume_recovery_code,
+    consume_totp_step,
+)
 
 router = APIRouter(prefix="/auth/mfa", tags=["auth"])
 
