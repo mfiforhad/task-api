@@ -9,8 +9,6 @@ from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import CurrentUser, DbSession, SettingsDep
 from app.core.config import Settings
-from app.core.email import render_email, send_email
-from app.core.mfa import decrypt_totp_secret, matching_totp_step
 from app.core.exceptions import (
     BadRequestError,
     ConflictError,
@@ -19,6 +17,8 @@ from app.core.exceptions import (
     TooManyRequestsError,
     UnauthorizedError,
 )
+from app.core.email import render_email, send_email
+from app.core.mfa import decrypt_totp_secret, matching_totp_step
 from app.core.security import (
     REFRESH_TOKEN,
     create_access_token,
@@ -37,8 +37,8 @@ from app.schemas.auth import (
     ForgotPasswordRequest,
     LoginRequest,
     MeResponse,
-    ReauthenticateRequest,
     MessageResponse,
+    ReauthenticateRequest,
     RefreshRequest,
     RegisterRequest,
     ResetPasswordRequest,
@@ -46,9 +46,9 @@ from app.schemas.auth import (
     VerifyEmailRequest,
 )
 from app.schemas.mfa import MfaChallengeResponse
-from app.services.mfa import consume_recovery_code, consume_totp_step
 from app.schemas.user import UserRead
 from app.services.audit import record_audit
+from app.services.mfa import consume_recovery_code, consume_totp_step
 from app.services.queue import enqueue_job
 
 router = APIRouter(prefix="/auth", tags=["auth"])
