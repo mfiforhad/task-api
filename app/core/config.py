@@ -118,6 +118,13 @@ class Settings(BaseSettings):
     smtp_user: str | None = None
     smtp_password: SecretStr | None = None
     email_links_base_url: str = "http://localhost:8000"
+    totp_encryption_key: SecretStr | None = None
+    totp_rate_limit_per_minute: int = Field(default=5, ge=1)
+    oidc_issuer: str | None = None
+    oidc_client_id: str | None = None
+    oidc_client_secret: SecretStr | None = None
+    oidc_redirect_uri: str | None = None
+    oauth_state_ttl_seconds: int = Field(default=300, ge=60, le=600)
 
     @property
     def async_database_url(self) -> str:
@@ -138,6 +145,18 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def guard_production(self) -> "Settings":
+        oidc_values = (self.oidc_issuer, self.oidc_client_id, self.oidc_client_secret, self.oidc_redirect_uri)
+        if any(value is not None for value in oidc_values) and not all(value is not None for value in oidc_values):
+            raise ValueError("OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, and OIDC_REDIRECT_URI must be configured together")
+        if self.oidc_issuer is not None:
+            from urllib.parse import urlsplit
+
+            issuer = urlsplit(self.oidc_issuer)
+            redirect = urlsplit(self.oidc_redirect_uri or "")
+            if issuer.scheme not in {"https", "http"} or not issuer.netloc or issuer.query or issuer.fragment:
+                raise ValueError("OIDC_ISSUER must be an absolute issuer URL")
+            if self.environment == "production" and (issuer.scheme != "https" or redirect.scheme != "https"):
+                raise ValueError("OIDC issuer and redirect URI must use HTTPS in production")
         if self.environment == "production":
             if self.secret_key.get_secret_value() == DEFAULT_DEV_SECRET:
                 raise ValueError(
