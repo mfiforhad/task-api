@@ -1,16 +1,13 @@
-import uuid
 from datetime import UTC, datetime
 from uuid import UUID
 
 import jwt
 from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy import delete
-from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import DbSession, RecentReauthenticatedUser, SettingsDep
 from app.api.v1.auth import _set_refresh_cookie, _store_refresh_token, _token_response
-from app.core.config import Settings
 from app.core.exceptions import BadRequestError, ConflictError, TooManyRequestsError, UnauthorizedError
 from app.core.mfa import (
     decrypt_totp_secret,
@@ -22,9 +19,9 @@ from app.core.mfa import (
 )
 from app.core.rate_limit import login_limiter
 from app.core.security import MFA_TOKEN, create_access_token, decode_token, hash_password
-from app.models import MfaChallenge, MfaRecoveryCode, User
+from app.models import MfaRecoveryCode, User
 from app.schemas.auth import MessageResponse, TokenResponse
-from app.schemas.mfa import MfaChallengeResponse, MfaEnableRequest, MfaSetupResponse, MfaVerifyRequest
+from app.schemas.mfa import MfaEnableRequest, MfaSetupResponse, MfaVerifyRequest
 from app.services.audit import record_audit
 from app.services.mfa import consume_mfa_challenge, consume_recovery_code, consume_totp_step
 
@@ -57,7 +54,6 @@ async def setup(
     secret = new_totp_secret()
     current_user.totp_secret_ciphertext = encrypt_totp_secret(secret, settings)
     current_user.totp_last_used_step = None
-    await db.commit()
     record_audit(
         db, action="mfa.setup", outcome="started", user_id=current_user.id, request=request
     )
@@ -86,6 +82,7 @@ async def enable(
         raise UnauthorizedError("Invalid or already-used authenticator code")
 
     current_user.totp_enabled = True
+    current_user.reauthenticated_at = None
     codes = new_recovery_codes()
     for code in codes:
         code_hash = await run_in_threadpool(hash_password, code)
