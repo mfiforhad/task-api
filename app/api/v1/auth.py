@@ -100,6 +100,56 @@ def _store_refresh_token(
     return token
 
 
+async def _create_mfa_challenge_response(
+    *,
+    db: AsyncSession,
+    user: User,
+    request: Request,
+    response: Response,
+    settings: Settings,
+    audit_outcome: str = "mfa_required",
+) -> MfaChallengeResponse:
+    if user.totp_secret_ciphertext is None:
+        raise UnauthorizedError("MFA is not configured correctly")
+
+    # Do not leave an older refresh cookie usable when the login flow is waiting
+    # for a second factor. Revoke the presented refresh token before returning
+    # a challenge-only response.
+    raw_refresh = request.cookies.get(REFRESH_COOKIE)
+    if raw_refresh:
+        try:
+            claims = decode_token(raw_refresh, settings, REFRESH_TOKEN)
+        except jwt.InvalidTokenError:
+            claims = None
+        if claims is not None:
+            stored = await db.scalar(
+                select(RefreshToken).where(RefreshToken.jti == claims.get("jti"))
+            )
+            if stored is not None and stored.revoked_at is None:
+                stored.revoked_at = _now()
+                record_audit(
+                    db,
+                    action="auth.refresh_token.revoke",
+                    outcome="mfa_challenge",
+                    user_id=stored.user_id,
+                    request=request,
+                )
+
+    _clear_refresh_cookie(response)
+    user.reauthenticated_at = None
+    mfa_token, jti, expires_at = create_mfa_token(str(user.id), settings)
+    db.add(MfaChallenge(user_id=user.id, token_jti=jti, expires_at=expires_at))
+    record_audit(
+        db,
+        action="auth.login",
+        outcome=audit_outcome,
+        user_id=user.id,
+        request=request,
+    )
+    await db.commit()
+    return MfaChallengeResponse(mfa_token=mfa_token)
+
+
 def _token_response(user: User, access_token: str, settings: Settings) -> TokenResponse:
     return TokenResponse(
         access_token=access_token,
@@ -334,16 +384,13 @@ async def login(
     user.failed_login_count = 0
     user.locked_until = None
     if user.totp_enabled:
-        if user.totp_secret_ciphertext is None:
-            raise UnauthorizedError("MFA is not configured correctly")
-        mfa_token, jti, expires_at = create_mfa_token(str(user.id), settings)
-        user.reauthenticated_at = None
-        db.add(MfaChallenge(user_id=user.id, token_jti=jti, expires_at=expires_at))
-        record_audit(
-            db, action="auth.login", outcome="mfa_required", user_id=user.id, request=request
+        return await _create_mfa_challenge_response(
+            db=db,
+            user=user,
+            request=request,
+            response=response,
+            settings=settings,
         )
-        await db.commit()
-        return MfaChallengeResponse(mfa_token=mfa_token)
 
     user.reauthenticated_at = _now()
     access_token, _ = create_access_token(str(user.id), user.role, settings)
