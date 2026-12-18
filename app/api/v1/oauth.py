@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
+from pydantic import EmailStr, TypeAdapter, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import DbSession, HttpClient, RecentReauthenticatedUser, SettingsDep
@@ -30,6 +31,7 @@ from app.schemas.mfa import MfaChallengeResponse
 from app.services.audit import record_audit
 
 router = APIRouter(prefix="/auth/oauth", tags=["auth"])
+EMAIL_ADAPTER = TypeAdapter(EmailStr)
 
 
 def _now() -> datetime:
@@ -73,7 +75,7 @@ async def _discovery(http: httpx.AsyncClient, issuer: str, settings: Settings) -
     for field in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
         endpoint = metadata.get(field)
         parsed = urlsplit(endpoint or "")
-        if parsed.scheme not in ({"https"} if settings.environment == "production" else {"https", "http"}) or not parsed.netloc or parsed.username or parsed.password or parsed.fragment:
+        if parsed.scheme not in ({"https"} if settings.environment == "production" else {"https", "http"}) or not parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise UnauthorizedError("OIDC discovery contains an unsafe endpoint")
     return metadata
 
@@ -300,7 +302,9 @@ async def oauth_callback(
         client_id=client_id,
         expected_nonce=nonce,
     )
-    subject = claims["sub"]
+    subject = claims.get("sub")
+    if not isinstance(subject, str) or not subject:
+        raise UnauthorizedError("OIDC subject is invalid")
     linked = await db.scalar(
         select(User).where(User.oauth_issuer == issuer, User.oauth_subject == subject)
     )
@@ -329,9 +333,13 @@ async def oauth_callback(
         return MessageResponse(message="External identity linked.")
 
     if linked is None:
-        email = claims.get("email")
-        if not isinstance(email, str) or claims.get("email_verified") is not True or len(email) > 255 or "@" not in email:
+        email_claim = claims.get("email")
+        if not isinstance(email_claim, str) or claims.get("email_verified") is not True:
             raise UnauthorizedError("A verified provider email is required for new accounts")
+        try:
+            email = str(EMAIL_ADAPTER.validate_python(email_claim))
+        except ValidationError as exc:
+            raise UnauthorizedError("Provider email is invalid") from exc
         email_owner = await db.scalar(
             select(User).where(func.lower(User.email) == email.lower())
         )
