@@ -9,16 +9,13 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 import jwt
-import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from pydantic import SecretStr
 from sqlalchemy import select
 from fastapi.testclient import TestClient
 
 from app.core.mfa import (
-    decrypt_totp_secret,
     encrypt_totp_secret,
-    matching_totp_step,
     new_totp_secret,
     provisioning_uri,
     totp_at_step,
