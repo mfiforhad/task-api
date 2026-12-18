@@ -153,9 +153,9 @@ class Settings(BaseSettings):
 
             issuer = urlsplit(self.oidc_issuer)
             redirect = urlsplit(self.oidc_redirect_uri or "")
-            if issuer.scheme not in {"https", "http"} or not issuer.netloc or issuer.query or issuer.fragment:
+            if issuer.scheme not in {"https", "http"} or not issuer.netloc or issuer.username or issuer.password or issuer.query or issuer.fragment:
                 raise ValueError("OIDC_ISSUER must be an absolute issuer URL")
-            if redirect.scheme not in {"https", "http"} or not redirect.netloc or redirect.username or redirect.password or redirect.fragment:
+            if redirect.scheme not in {"https", "http"} or not redirect.netloc or redirect.username or redirect.password or redirect.query or redirect.fragment:
                 raise ValueError("OIDC_REDIRECT_URI must be an absolute redirect URL")
             if self.environment == "production" and (issuer.scheme != "https" or redirect.scheme != "https"):
                 raise ValueError("OIDC issuer and redirect URI must use HTTPS in production")
