@@ -7,7 +7,7 @@ from uuid import UUID
 
 import httpx
 import jwt
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -18,7 +18,6 @@ from app.api.v1.auth import _set_refresh_cookie, _store_refresh_token, _token_re
 from app.core.config import Settings
 from app.core.exceptions import ConflictError, TooManyRequestsError, UnauthorizedError
 from app.core.mfa import decrypt_code_verifier, encrypt_code_verifier
-from app.core.rate_limit import login_limiter
 from app.core.security import create_access_token, hash_password, hash_token
 from app.models import OAuthState, User
 from app.schemas.auth import MessageResponse, TokenResponse
@@ -39,6 +38,10 @@ def _oidc_configured(settings: Settings) -> tuple[str, str, str, str]:
         settings.oidc_redirect_uri,
     )):
         raise HTTPException(status_code=503, detail="OIDC login is not configured")
+    assert settings.oidc_issuer is not None
+    assert settings.oidc_client_id is not None
+    assert settings.oidc_client_secret is not None
+    assert settings.oidc_redirect_uri is not None
     return (
         settings.oidc_issuer,
         settings.oidc_client_id,
@@ -62,7 +65,7 @@ async def _discovery(http: httpx.AsyncClient, issuer: str, settings: Settings) -
     for field in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
         endpoint = metadata.get(field)
         parsed = urlsplit(endpoint or "")
-        if parsed.scheme not in ({"https"} if settings.environment == "production" else {"https", "http"}) or not parsed.netloc:
+        if parsed.scheme not in ({"https"} if settings.environment == "production" else {"https", "http"}) or not parsed.netloc or parsed.username or parsed.password or parsed.fragment:
             raise UnauthorizedError("OIDC discovery contains an unsafe endpoint")
     return metadata
 
@@ -86,7 +89,7 @@ async def _start_authorization(
 ) -> RedirectResponse:
     issuer, client_id, _, redirect_uri = _oidc_configured(settings)
     ip = request.client.host if request.client else "unknown"
-    retry_after = await login_limiter.hit(
+    retry_after = await request.app.state.rate_limiter.hit(
         f"oauth:start:{ip}:{link_user_id or 'login'}", 10, window_seconds=60
     )
     if retry_after is not None:
@@ -248,6 +251,10 @@ async def oauth_callback(
     state: str = Query(min_length=20, max_length=256),
 ) -> TokenResponse | MessageResponse:
     issuer, client_id, client_secret, redirect_uri = _oidc_configured(settings)
+    ip = request.client.host if request.client else "unknown"
+    retry_after = await request.app.state.rate_limiter.hit(f"oauth:callback:{ip}", 20, window_seconds=60)
+    if retry_after is not None:
+        raise TooManyRequestsError("Too many OAuth callbacks.", headers={"Retry-After": str(retry_after)})
     state_row = await db.scalar(
         select(OAuthState)
         .where(
