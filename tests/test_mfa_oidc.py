@@ -10,9 +10,9 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import select
-from fastapi.testclient import TestClient
 
 from app.core.mfa import (
     decrypt_totp_secret,
