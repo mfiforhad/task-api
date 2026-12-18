@@ -15,13 +15,14 @@ from sqlalchemy import select
 from fastapi.testclient import TestClient
 
 from app.core.mfa import (
+    decrypt_totp_secret,
     encrypt_totp_secret,
     new_totp_secret,
     provisioning_uri,
     totp_at_step,
 )
-from app.core.security import hash_password
-from app.models import MfaRecoveryCode, User
+from app.core.security import REFRESH_TOKEN, decode_token, hash_password
+from app.models import MfaRecoveryCode, RefreshToken, User
 from tests.conftest import TEST_PASSWORD, sync_session_factory
 
 
@@ -117,6 +118,54 @@ def test_password_login_requires_mfa_and_challenge_is_one_use(
     )
     assert replay.status_code == 401
 
+
+
+def test_mfa_setup_enable_encrypts_secret_and_revokes_existing_refresh_sessions(client: TestClient) -> None:
+    _enable_totp_encryption(client)
+    user_id = _admin_id(client)
+    setup = client.post("/api/v1/auth/mfa/setup")
+    assert setup.status_code == 200, setup.text
+    provisioning = urlparse(setup.json()["provisioning_uri"])
+    secret = parse_qs(provisioning.query)["secret"][0]
+    code = totp_at_step(secret, int(time.time() // 30))
+
+    enabled = client.post("/api/v1/auth/mfa/enable", json={"code": code})
+    assert enabled.status_code == 200, enabled.text
+    recovery_codes = enabled.json()["recovery_codes"]
+    assert len(recovery_codes) == 10
+    assert client.cookies.get("refresh_token") is None
+
+    with sync_session_factory() as db:
+        user = db.get(User, user_id)
+        assert user is not None and user.totp_enabled
+        assert user.totp_secret_ciphertext != secret
+        assert decrypt_totp_secret(user.totp_secret_ciphertext, client.app.state.settings) == secret
+        assert db.query(MfaRecoveryCode).filter_by(user_id=user_id).count() == 10
+        assert db.query(RefreshToken).filter(
+            RefreshToken.user_id == user_id,
+            RefreshToken.revoked_at.is_(None),
+        ).count() == 0
+
+
+def test_mfa_challenge_revokes_a_preexisting_refresh_cookie(client: TestClient) -> None:
+    _enable_totp_encryption(client)
+    secret = new_totp_secret()
+    _set_mfa_user(client, secret)
+    old_cookie = client.cookies.get("refresh_token")
+    assert old_cookie
+    claims = decode_token(old_cookie, client.app.state.settings, REFRESH_TOKEN)
+
+    challenge = client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin@example.com", "password": TEST_PASSWORD},
+    )
+    assert challenge.status_code == 200
+    assert challenge.json()["mfa_required"] is True
+    assert client.cookies.get("refresh_token") is None
+
+    with sync_session_factory() as db:
+        stored = db.query(RefreshToken).filter_by(jti=claims["jti"]).one()
+        assert stored.revoked_at is not None
 
 def test_recovery_code_is_consumed_once_during_mfa_login(
     client: TestClient,
@@ -273,6 +322,46 @@ def test_oidc_login_uses_state_nonce_pkce_and_issuer_validation(
     )
     assert replay.status_code == 401
 
+
+
+def test_oidc_login_for_mfa_enabled_identity_returns_mfa_challenge(client: TestClient) -> None:
+    _enable_totp_encryption(client)
+    issuer = "https://issuer.example"
+    secret = new_totp_secret()
+    with sync_session_factory() as db:
+        user = User(
+            email="oidc-mfa@example.com",
+            hashed_password=hash_password(TEST_PASSWORD),
+            display_name="OIDC MFA",
+            is_verified=True,
+            is_active=True,
+            oauth_issuer=issuer,
+            oauth_subject="oidc-mfa-subject",
+            totp_secret_ciphertext=encrypt_totp_secret(secret, client.app.state.settings),
+            totp_enabled=True,
+        )
+        db.add(user)
+        db.commit()
+
+    fake = FakeOIDCClient(issuer, email="oidc-mfa@example.com", subject="oidc-mfa-subject")
+    _configure_oidc(client, fake)
+    state = _start_oidc(client, fake)
+    callback = client.get(
+        "/api/v1/auth/oauth/callback",
+        params={"code": "authorization-code", "state": state},
+    )
+    assert callback.status_code == 200, callback.text
+    challenge = callback.json()
+    assert challenge["mfa_required"] is True
+    assert "access_token" not in challenge
+    assert client.cookies.get("refresh_token") is None
+
+    code = totp_at_step(secret, int(time.time() // 30))
+    verified = client.post(
+        "/api/v1/auth/mfa/verify",
+        json={"mfa_token": challenge["mfa_token"], "code": code},
+    )
+    assert verified.status_code == 200, verified.text
 
 def test_oidc_email_collision_never_silently_links_local_account(
     client: TestClient,
