@@ -9,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import CurrentUser, DbSession, SettingsDep
 from app.core.config import Settings
+from app.core.email import render_email, send_email
 from app.core.exceptions import (
     BadRequestError,
     ConflictError,
@@ -17,7 +18,6 @@ from app.core.exceptions import (
     TooManyRequestsError,
     UnauthorizedError,
 )
-from app.core.email import render_email, send_email
 from app.core.mfa import decrypt_totp_secret, matching_totp_step
 from app.core.security import (
     REFRESH_TOKEN,
