@@ -21,7 +21,6 @@ from app.core.exceptions import (
 )
 from app.core.rate_limit import login_limiter
 from app.core.security import (
-    MFA_TOKEN,
     REFRESH_TOKEN,
     create_access_token,
     create_mfa_token,
@@ -339,6 +338,7 @@ async def login(
         if user.totp_secret_ciphertext is None:
             raise UnauthorizedError("MFA is not configured correctly")
         mfa_token, jti, expires_at = create_mfa_token(str(user.id), settings)
+        user.reauthenticated_at = None
         db.add(MfaChallenge(user_id=user.id, token_jti=jti, expires_at=expires_at))
         record_audit(
             db, action="auth.login", outcome="mfa_required", user_id=user.id, request=request
@@ -346,6 +346,7 @@ async def login(
         await db.commit()
         return MfaChallengeResponse(mfa_token=mfa_token)
 
+    user.reauthenticated_at = _now()
     access_token, _ = create_access_token(str(user.id), user.role, settings)
     refresh_token = _store_refresh_token(
         db, user=user, settings=settings, request=request
@@ -392,6 +393,8 @@ async def reauthenticate(
         raise UnauthorizedError("Re-authentication failed")
 
     if current_user.totp_enabled:
+        if settings.totp_encryption_key is None:
+            raise UnauthorizedError("MFA encryption is not configured")
         if payload.mfa_code is None or current_user.totp_secret_ciphertext is None:
             raise UnauthorizedError("A current MFA code is required")
         secret = decrypt_totp_secret(current_user.totp_secret_ciphertext, settings)
