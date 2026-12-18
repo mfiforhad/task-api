@@ -6,6 +6,7 @@ import secrets
 import time
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
+from uuid import UUID
 
 import httpx
 import jwt
@@ -34,8 +35,8 @@ def _enable_totp_encryption(client: TestClient) -> None:
     )
 
 
-def _admin_id(client: TestClient):
-    return client.get("/api/v1/auth/me").json()["id"]
+def _admin_id(client: TestClient) -> UUID:
+    return UUID(client.get("/api/v1/auth/me").json()["id"])
 
 
 def _set_mfa_user(client: TestClient, secret: str) -> None:
