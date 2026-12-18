@@ -40,7 +40,7 @@ def _oidc_configured(settings: Settings) -> tuple[str, str, str, str]:
     )):
         raise HTTPException(status_code=503, detail="OIDC login is not configured")
     return (
-        settings.oidc_issuer.rstrip("/"),
+        settings.oidc_issuer,
         settings.oidc_client_id,
         settings.oidc_client_secret.get_secret_value(),
         settings.oidc_redirect_uri,
@@ -56,7 +56,7 @@ async def _discovery(http: httpx.AsyncClient, issuer: str, settings: Settings) -
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(status_code=502, detail="OIDC discovery failed") from exc
 
-    if metadata.get("issuer", "").rstrip("/") != issuer:
+    if metadata.get("issuer") != issuer:
         raise UnauthorizedError("OIDC discovery issuer does not match configuration")
 
     for field in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
@@ -225,6 +225,11 @@ async def _validate_id_token(
 
     if claims.get("nonce") != expected_nonce or not claims.get("sub"):
         raise UnauthorizedError("OIDC nonce or subject is invalid")
+    audience = claims.get("aud")
+    if isinstance(audience, list) and len(audience) > 1 and claims.get("azp") != client_id:
+        raise UnauthorizedError("OIDC authorized party is invalid")
+    if claims.get("azp") not in (None, client_id):
+        raise UnauthorizedError("OIDC authorized party is invalid")
     return claims
 
 
@@ -234,13 +239,13 @@ async def _validate_id_token(
     include_in_schema=True,
 )
 async def oauth_callback(
+    request: Request,
+    response: Response,
+    db: DbSession,
+    settings: SettingsDep,
+    http: HttpClient,
     code: str = Query(min_length=1, max_length=2048),
     state: str = Query(min_length=20, max_length=256),
-    request: Request = None,
-    response: Response = None,
-    db: DbSession = None,
-    settings: SettingsDep = None,
-    http: HttpClient = None,
 ) -> TokenResponse | MessageResponse:
     issuer, client_id, client_secret, redirect_uri = _oidc_configured(settings)
     state_row = await db.scalar(
@@ -305,7 +310,7 @@ async def oauth_callback(
 
     if linked is None:
         email = claims.get("email")
-        if not isinstance(email, str) or claims.get("email_verified") is not True:
+        if not isinstance(email, str) or claims.get("email_verified") is not True or len(email) > 255 or "@" not in email:
             raise UnauthorizedError("A verified provider email is required for new accounts")
         email_owner = await db.scalar(
             select(User).where(func.lower(User.email) == email.lower())
