@@ -19,7 +19,6 @@ from app.core.exceptions import (
     TooManyRequestsError,
     UnauthorizedError,
 )
-from app.core.rate_limit import login_limiter
 from app.core.security import (
     REFRESH_TOKEN,
     create_access_token,
@@ -268,7 +267,7 @@ async def login(
 ) -> TokenResponse | MfaChallengeResponse:
     email = str(payload.email)
     ip = request.client.host if request.client else "unknown"
-    retry_after = await login_limiter.hit(
+    retry_after = await request.app.state.rate_limiter.hit(
         f"login:{ip}:{email.lower()}",
         settings.login_rate_limit_per_minute,
         window_seconds=60,
@@ -376,7 +375,7 @@ async def reauthenticate(
         (f"reauth:ip:{ip}", settings.login_rate_limit_per_minute),
         (f"reauth:user:{current_user.id}", settings.totp_rate_limit_per_minute),
     ):
-        retry_after = await login_limiter.hit(key, limit, window_seconds=60)
+        retry_after = await request.app.state.rate_limiter.hit(key, limit, window_seconds=60)
         if retry_after is not None:
             raise TooManyRequestsError(
                 "Too many re-authentication attempts. Try again later.",
