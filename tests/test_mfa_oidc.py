@@ -17,6 +17,7 @@ from sqlalchemy import select
 from app.core.mfa import (
     decrypt_totp_secret,
     encrypt_totp_secret,
+    matching_totp_step,
     new_totp_secret,
     provisioning_uri,
     totp_at_step,
