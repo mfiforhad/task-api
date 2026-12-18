@@ -75,6 +75,8 @@ async def enable(
     ip = request.client.host if request.client else "unknown"
     await _rate_limit(request, f"mfa:enable:{current_user.id}:{ip}", settings.totp_rate_limit_per_minute)
 
+    if settings.totp_encryption_key is None:
+        raise HTTPException(status_code=503, detail="TOTP encryption is not configured")
     secret = decrypt_totp_secret(current_user.totp_secret_ciphertext, settings)
     step = matching_totp_step(secret, payload.code)
     if step is None or not await consume_totp_step(db, current_user.id, step):
