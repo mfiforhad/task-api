@@ -10,6 +10,7 @@ from starlette.concurrency import run_in_threadpool
 from app.api.deps import CurrentUser, DbSession, SettingsDep
 from app.core.config import Settings
 from app.core.email import render_email, send_email
+from app.core.mfa import decrypt_totp_secret, matching_totp_step
 from app.core.exceptions import (
     BadRequestError,
     ConflictError,
@@ -20,8 +21,10 @@ from app.core.exceptions import (
 )
 from app.core.rate_limit import login_limiter
 from app.core.security import (
+    MFA_TOKEN,
     REFRESH_TOKEN,
     create_access_token,
+    create_mfa_token,
     create_refresh_token,
     decode_token,
     hash_password,
@@ -30,12 +33,13 @@ from app.core.security import (
     verify_dummy_password,
     verify_password,
 )
-from app.models import ActionToken, RefreshToken, User
+from app.models import ActionToken, MfaChallenge, RefreshToken, User
 from app.models.token import PURPOSE_RESET_PASSWORD, PURPOSE_VERIFY_EMAIL
 from app.schemas.auth import (
     ForgotPasswordRequest,
     LoginRequest,
     MeResponse,
+    ReauthenticateRequest,
     MessageResponse,
     RefreshRequest,
     RegisterRequest,
@@ -43,6 +47,8 @@ from app.schemas.auth import (
     TokenResponse,
     VerifyEmailRequest,
 )
+from app.schemas.mfa import MfaChallengeResponse
+from app.services.mfa import consume_recovery_code, consume_totp_step
 from app.schemas.user import UserRead
 from app.services.audit import record_audit
 from app.services.queue import enqueue_job
@@ -252,7 +258,7 @@ async def verify_email(
 
 
 @router.post(
-    "/login", response_model=TokenResponse, summary="Exchange credentials for tokens"
+    "/login", response_model=TokenResponse | MfaChallengeResponse, summary="Exchange credentials for tokens"
 )
 async def login(
     payload: LoginRequest,
@@ -260,7 +266,7 @@ async def login(
     response: Response,
     db: DbSession,
     settings: SettingsDep,
-) -> TokenResponse:
+) -> TokenResponse | MfaChallengeResponse:
     email = str(payload.email)
     ip = request.client.host if request.client else "unknown"
     retry_after = await login_limiter.hit(
@@ -329,6 +335,17 @@ async def login(
 
     user.failed_login_count = 0
     user.locked_until = None
+    if user.totp_enabled:
+        if user.totp_secret_ciphertext is None:
+            raise UnauthorizedError("MFA is not configured correctly")
+        mfa_token, jti, expires_at = create_mfa_token(str(user.id), settings)
+        db.add(MfaChallenge(user_id=user.id, token_jti=jti, expires_at=expires_at))
+        record_audit(
+            db, action="auth.login", outcome="mfa_required", user_id=user.id, request=request
+        )
+        await db.commit()
+        return MfaChallengeResponse(mfa_token=mfa_token)
+
     access_token, _ = create_access_token(str(user.id), user.role, settings)
     refresh_token = _store_refresh_token(
         db, user=user, settings=settings, request=request
@@ -339,6 +356,61 @@ async def login(
     await db.commit()
     _set_refresh_cookie(response, refresh_token, settings)
     return _token_response(user, access_token, settings)
+
+
+@router.post(
+    "/reauthenticate",
+    response_model=MessageResponse,
+    summary="Require a fresh password and MFA proof for sensitive account changes",
+)
+async def reauthenticate(
+    payload: ReauthenticateRequest,
+    request: Request,
+    db: DbSession,
+    settings: SettingsDep,
+    current_user: CurrentUser,
+) -> MessageResponse:
+    ip = request.client.host if request.client else "unknown"
+    for key, limit in (
+        (f"reauth:ip:{ip}", settings.login_rate_limit_per_minute),
+        (f"reauth:user:{current_user.id}", settings.totp_rate_limit_per_minute),
+    ):
+        retry_after = await login_limiter.hit(key, limit, window_seconds=60)
+        if retry_after is not None:
+            raise TooManyRequestsError(
+                "Too many re-authentication attempts. Try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    if not current_user.is_active or not await run_in_threadpool(
+        verify_password, payload.password, current_user.hashed_password
+    ):
+        record_audit(
+            db, action="auth.reauthenticate", outcome="failed", user_id=current_user.id, request=request
+        )
+        await db.commit()
+        raise UnauthorizedError("Re-authentication failed")
+
+    if current_user.totp_enabled:
+        if payload.mfa_code is None or current_user.totp_secret_ciphertext is None:
+            raise UnauthorizedError("A current MFA code is required")
+        secret = decrypt_totp_secret(current_user.totp_secret_ciphertext, settings)
+        step = matching_totp_step(secret, payload.mfa_code)
+        if step is not None:
+            consumed = await consume_totp_step(db, current_user.id, step)
+        else:
+            consumed = await consume_recovery_code(db, current_user.id, payload.mfa_code)
+        if not consumed:
+            raise UnauthorizedError("MFA code is invalid or already used")
+    elif payload.mfa_code is not None:
+        raise BadRequestError("MFA is not enabled for this account")
+
+    current_user.reauthenticated_at = _now()
+    record_audit(
+        db, action="auth.reauthenticate", outcome="success", user_id=current_user.id, request=request
+    )
+    await db.commit()
+    return MessageResponse(message="Re-authentication valid for five minutes.")
 
 
 @router.post("/refresh", response_model=TokenResponse, summary="Rotate a refresh token")
@@ -440,6 +512,9 @@ async def logout(
             )
             if stored is not None and stored.revoked_at is None:
                 stored.revoked_at = _now()
+                user = await db.get(User, stored.user_id)
+                if user is not None:
+                    user.reauthenticated_at = None
                 record_audit(
                     db,
                     action="auth.logout",
@@ -519,6 +594,7 @@ async def reset_password(
         raise BadRequestError("Invalid or expired reset token")
 
     user.hashed_password = await run_in_threadpool(hash_password, payload.new_password)
+    user.reauthenticated_at = None
     user.failed_login_count = 0
     user.locked_until = None
     token.used_at = now
