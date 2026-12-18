@@ -9,9 +9,9 @@ import httpx
 import jwt
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
+from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
-from pydantic import EmailStr, TypeAdapter, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import DbSession, HttpClient, RecentReauthenticatedUser, SettingsDep
@@ -65,8 +65,8 @@ async def _discovery(http: httpx.AsyncClient, issuer: str, settings: Settings) -
         response.raise_for_status()
         metadata = response.json()
         if not isinstance(metadata, dict):
-            raise ValueError("OIDC discovery response must be an object")
-    except (httpx.HTTPError, ValueError) as exc:
+            raise TypeError("OIDC discovery response must be an object")
+    except (httpx.HTTPError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=502, detail="OIDC discovery failed") from exc
 
     if metadata.get("issuer") != issuer:
