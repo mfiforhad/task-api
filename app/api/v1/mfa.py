@@ -3,11 +3,11 @@ from uuid import UUID
 
 import jwt
 from fastapi import APIRouter, HTTPException, Request, Response
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import DbSession, RecentReauthenticatedUser, SettingsDep
-from app.api.v1.auth import _set_refresh_cookie, _store_refresh_token, _token_response
+from app.api.v1.auth import _clear_refresh_cookie, _set_refresh_cookie, _store_refresh_token, _token_response
 from app.core.exceptions import ConflictError, TooManyRequestsError, UnauthorizedError
 from app.core.mfa import (
     decrypt_totp_secret,
@@ -18,7 +18,7 @@ from app.core.mfa import (
     provisioning_uri,
 )
 from app.core.security import MFA_TOKEN, create_access_token, decode_token, hash_password
-from app.models import MfaRecoveryCode, User
+from app.models import MfaRecoveryCode, RefreshToken, User
 from app.schemas.auth import MessageResponse, TokenResponse
 from app.schemas.mfa import MfaEnableRequest, MfaSetupResponse, MfaVerifyRequest
 from app.services.audit import record_audit
@@ -66,6 +66,7 @@ async def setup(
 async def enable(
     payload: MfaEnableRequest,
     request: Request,
+    response: Response,
     current_user: RecentReauthenticatedUser,
     db: DbSession,
     settings: SettingsDep,
@@ -84,6 +85,12 @@ async def enable(
 
     current_user.totp_enabled = True
     current_user.reauthenticated_at = None
+    await db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == current_user.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=datetime.now(UTC))
+    )
+    _clear_refresh_cookie(response)
     codes = new_recovery_codes()
     for code in codes:
         code_hash = await run_in_threadpool(hash_password, code)
@@ -156,6 +163,7 @@ async def verify(
 @router.post("/disable", response_model=MessageResponse)
 async def disable(
     request: Request,
+    response: Response,
     current_user: RecentReauthenticatedUser,
     db: DbSession,
 ) -> MessageResponse:
@@ -163,6 +171,12 @@ async def disable(
     current_user.totp_secret_ciphertext = None
     current_user.totp_last_used_step = None
     current_user.reauthenticated_at = None
+    await db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == current_user.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=datetime.now(UTC))
+    )
+    _clear_refresh_cookie(response)
     await db.execute(
         delete(MfaRecoveryCode).where(MfaRecoveryCode.user_id == current_user.id)
     )
