@@ -17,7 +17,6 @@ from app.core.mfa import (
     new_totp_secret,
     provisioning_uri,
 )
-from app.core.rate_limit import login_limiter
 from app.core.security import MFA_TOKEN, create_access_token, decode_token, hash_password
 from app.models import MfaRecoveryCode, User
 from app.schemas.auth import MessageResponse, TokenResponse
@@ -28,8 +27,8 @@ from app.services.mfa import consume_mfa_challenge, consume_recovery_code, consu
 router = APIRouter(prefix="/auth/mfa", tags=["auth"])
 
 
-async def _rate_limit(key: str, limit: int) -> None:
-    retry_after = await login_limiter.hit(key, limit, window_seconds=60)
+async def _rate_limit(request: Request, key: str, limit: int) -> None:
+    retry_after = await request.app.state.rate_limiter.hit(key, limit, window_seconds=60)
     if retry_after is not None:
         raise TooManyRequestsError(
             "Too many MFA attempts. Try again later.",
@@ -49,7 +48,7 @@ async def setup(
     if current_user.totp_enabled:
         raise ConflictError("MFA is already enabled")
     ip = request.client.host if request.client else "unknown"
-    await _rate_limit(f"mfa:setup:{current_user.id}:{ip}", settings.totp_rate_limit_per_minute)
+    await _rate_limit(request, f"mfa:setup:{current_user.id}:{ip}", settings.totp_rate_limit_per_minute)
 
     secret = new_totp_secret()
     current_user.totp_secret_ciphertext = encrypt_totp_secret(secret, settings)
@@ -74,7 +73,7 @@ async def enable(
     if current_user.totp_enabled or current_user.totp_secret_ciphertext is None:
         raise ConflictError("Start MFA setup before enabling it")
     ip = request.client.host if request.client else "unknown"
-    await _rate_limit(f"mfa:enable:{current_user.id}:{ip}", settings.totp_rate_limit_per_minute)
+    await _rate_limit(request, f"mfa:enable:{current_user.id}:{ip}", settings.totp_rate_limit_per_minute)
 
     secret = decrypt_totp_secret(current_user.totp_secret_ciphertext, settings)
     step = matching_totp_step(secret, payload.code)
@@ -103,7 +102,7 @@ async def verify(
     settings: SettingsDep,
 ) -> TokenResponse:
     ip = request.client.host if request.client else "unknown"
-    await _rate_limit(f"mfa:ip:{ip}", settings.totp_rate_limit_per_minute * 3)
+    await _rate_limit(request, f"mfa:ip:{ip}", settings.totp_rate_limit_per_minute * 3)
     try:
         claims = decode_token(payload.mfa_token, settings, MFA_TOKEN)
         user_id = UUID(claims["sub"])
@@ -112,6 +111,7 @@ async def verify(
         raise UnauthorizedError("Invalid or expired MFA challenge") from exc
 
     await _rate_limit(
+        request,
         f"mfa:user:{user_id}", settings.totp_rate_limit_per_minute
     )
     user = await db.get(User, user_id)
