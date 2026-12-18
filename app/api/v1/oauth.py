@@ -9,7 +9,7 @@ import httpx
 import jwt
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
@@ -51,11 +51,13 @@ def _oidc_configured(settings: Settings) -> tuple[str, str, str, str]:
 
 
 async def _discovery(http: httpx.AsyncClient, issuer: str, settings: Settings) -> dict:
-    discovery_url = f"{issuer}/.well-known/openid-configuration"
+    discovery_url = f"{issuer.rstrip(chr(47))}/.well-known/openid-configuration"
     try:
         response = await http.get(discovery_url)
         response.raise_for_status()
         metadata = response.json()
+        if not isinstance(metadata, dict):
+            raise ValueError("OIDC discovery response must be an object")
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(status_code=502, detail="OIDC discovery failed") from exc
 
@@ -99,6 +101,7 @@ async def _start_authorization(
         )
 
     metadata = await _discovery(http, issuer, settings)
+    await db.execute(delete(OAuthState).where(OAuthState.expires_at < _now() - timedelta(hours=1)))
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
@@ -223,7 +226,7 @@ async def _validate_id_token(
             options={"require": ["exp", "iat", "sub", "iss", "aud", "nonce"]},
             leeway=60,
         )
-    except (jwt.InvalidTokenError, httpx.HTTPError, ValueError, StopIteration) as exc:
+    except (jwt.PyJWTError, httpx.HTTPError, ValueError, StopIteration) as exc:
         raise UnauthorizedError("OIDC ID token is invalid") from exc
 
     if claims.get("nonce") != expected_nonce or not claims.get("sub"):
@@ -312,7 +315,11 @@ async def oauth_callback(
         record_audit(
             db, action="oauth.account_link", outcome="success", user_id=target.id, request=request
         )
-        await db.commit()
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+            raise ConflictError("Provider identity is already linked to another account") from None
         return MessageResponse(message="External identity linked.")
 
     if linked is None:
@@ -326,9 +333,12 @@ async def oauth_callback(
             raise ConflictError(
                 "An account with this email exists. Sign in locally, re-authenticate, and use the account-linking flow."
             )
+        display_name = claims.get("name")
+        if not isinstance(display_name, str) or not display_name.strip():
+            display_name = email.split("@", maxsplit=1)[0]
         linked = User(
             email=email,
-            display_name=claims.get("name") or email.split("@", maxsplit=1)[0],
+            display_name=display_name.strip()[:100],
             hashed_password=await run_in_threadpool(hash_password, secrets.token_urlsafe(48)),
             role="member",
             is_verified=True,
