@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, Index, Integer, String, Text, UniqueConstraint, func, text
+from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, String, Text, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -47,7 +47,7 @@ class User(Base):
     totp_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false"), nullable=False
     )
-    totp_last_used_step: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    totp_last_used_step: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     reauthenticated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     oauth_issuer: Mapped[str | None] = mapped_column(Text, nullable=True)
     oauth_subject: Mapped[str | None] = mapped_column(Text, nullable=True)
