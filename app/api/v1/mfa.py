@@ -7,7 +7,12 @@ from sqlalchemy import delete, update
 from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import DbSession, RecentReauthenticatedUser, SettingsDep
-from app.api.v1.auth import _clear_refresh_cookie, _set_refresh_cookie, _store_refresh_token, _token_response
+from app.api.v1.auth import (
+    _clear_refresh_cookie,
+    _set_refresh_cookie,
+    _store_refresh_token,
+    _token_response,
+)
 from app.core.exceptions import ConflictError, TooManyRequestsError, UnauthorizedError
 from app.core.mfa import (
     decrypt_totp_secret,
@@ -17,7 +22,12 @@ from app.core.mfa import (
     new_totp_secret,
     provisioning_uri,
 )
-from app.core.security import MFA_TOKEN, create_access_token, decode_token, hash_password
+from app.core.security import (
+    MFA_TOKEN,
+    create_access_token,
+    decode_token,
+    hash_password,
+)
 from app.models import MfaRecoveryCode, RefreshToken, User
 from app.schemas.auth import MessageResponse, TokenResponse
 from app.schemas.mfa import MfaEnableRequest, MfaSetupResponse, MfaVerifyRequest
