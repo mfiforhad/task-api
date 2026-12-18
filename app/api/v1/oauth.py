@@ -14,13 +14,19 @@ from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import DbSession, HttpClient, RecentReauthenticatedUser, SettingsDep
-from app.api.v1.auth import _set_refresh_cookie, _store_refresh_token, _token_response
+from app.api.v1.auth import (
+    _create_mfa_challenge_response,
+    _set_refresh_cookie,
+    _store_refresh_token,
+    _token_response,
+)
 from app.core.config import Settings
 from app.core.exceptions import ConflictError, TooManyRequestsError, UnauthorizedError
 from app.core.mfa import decrypt_code_verifier, encrypt_code_verifier
 from app.core.security import create_access_token, hash_password, hash_token
 from app.models import OAuthState, User
 from app.schemas.auth import MessageResponse, TokenResponse
+from app.schemas.mfa import MfaChallengeResponse
 from app.services.audit import record_audit
 
 router = APIRouter(prefix="/auth/oauth", tags=["auth"])
@@ -241,7 +247,7 @@ async def _validate_id_token(
 
 @router.get(
     "/callback",
-    response_model=TokenResponse | MessageResponse,
+    response_model=TokenResponse | MessageResponse | MfaChallengeResponse,
     include_in_schema=True,
 )
 async def oauth_callback(
@@ -252,7 +258,7 @@ async def oauth_callback(
     http: HttpClient,
     code: str = Query(min_length=1, max_length=2048),
     state: str = Query(min_length=20, max_length=256),
-) -> TokenResponse | MessageResponse:
+) -> TokenResponse | MessageResponse | MfaChallengeResponse:
     issuer, client_id, client_secret, redirect_uri = _oidc_configured(settings)
     ip = request.client.host if request.client else "unknown"
     retry_after = await request.app.state.rate_limiter.hit(f"oauth:callback:{ip}", 20, window_seconds=60)
@@ -354,6 +360,16 @@ async def oauth_callback(
             raise ConflictError("Provider identity or email is already registered") from None
     elif not linked.is_active or not linked.is_verified:
         raise UnauthorizedError("Account is not available")
+
+    if linked.totp_enabled:
+        return await _create_mfa_challenge_response(
+            db=db,
+            user=linked,
+            request=request,
+            response=response,
+            settings=settings,
+            audit_outcome="mfa_required_oidc",
+        )
 
     access_token, _ = create_access_token(str(linked.id), linked.role, settings)
     refresh_token = _store_refresh_token(
