@@ -42,7 +42,9 @@ router = APIRouter(prefix="/auth/mfa", tags=["auth"])
 
 
 async def _rate_limit(request: Request, key: str, limit: int) -> None:
-    retry_after = await request.app.state.rate_limiter.hit(key, limit, window_seconds=60)
+    retry_after = await request.app.state.rate_limiter.hit(
+        key, limit, window_seconds=60
+    )
     if retry_after is not None:
         raise TooManyRequestsError(
             "Too many MFA attempts. Try again later.",
@@ -62,13 +64,21 @@ async def setup(
     if current_user.totp_enabled:
         raise ConflictError("MFA is already enabled")
     ip = request.client.host if request.client else "unknown"
-    await _rate_limit(request, f"mfa:setup:{current_user.id}:{ip}", settings.totp_rate_limit_per_minute)
+    await _rate_limit(
+        request,
+        f"mfa:setup:{current_user.id}:{ip}",
+        settings.totp_rate_limit_per_minute,
+    )
 
     secret = new_totp_secret()
     current_user.totp_secret_ciphertext = encrypt_totp_secret(secret, settings)
     current_user.totp_last_used_step = None
     record_audit(
-        db, action="mfa.setup", outcome="started", user_id=current_user.id, request=request
+        db,
+        action="mfa.setup",
+        outcome="started",
+        user_id=current_user.id,
+        request=request,
     )
     await db.commit()
     return MfaSetupResponse(
@@ -88,7 +98,11 @@ async def enable(
     if current_user.totp_enabled or current_user.totp_secret_ciphertext is None:
         raise ConflictError("Start MFA setup before enabling it")
     ip = request.client.host if request.client else "unknown"
-    await _rate_limit(request, f"mfa:enable:{current_user.id}:{ip}", settings.totp_rate_limit_per_minute)
+    await _rate_limit(
+        request,
+        f"mfa:enable:{current_user.id}:{ip}",
+        settings.totp_rate_limit_per_minute,
+    )
 
     if settings.totp_encryption_key is None:
         raise HTTPException(status_code=503, detail="TOTP encryption is not configured")
@@ -101,7 +115,9 @@ async def enable(
     current_user.reauthenticated_at = None
     await db.execute(
         update(RefreshToken)
-        .where(RefreshToken.user_id == current_user.id, RefreshToken.revoked_at.is_(None))
+        .where(
+            RefreshToken.user_id == current_user.id, RefreshToken.revoked_at.is_(None)
+        )
         .values(revoked_at=datetime.now(UTC))
     )
     _clear_refresh_cookie(response)
@@ -110,7 +126,11 @@ async def enable(
         code_hash = await run_in_threadpool(hash_password, code)
         db.add(MfaRecoveryCode(user_id=current_user.id, code_hash=code_hash))
     record_audit(
-        db, action="mfa.enable", outcome="success", user_id=current_user.id, request=request
+        db,
+        action="mfa.enable",
+        outcome="success",
+        user_id=current_user.id,
+        request=request,
     )
     await db.commit()
     return {"recovery_codes": codes}
@@ -134,8 +154,7 @@ async def verify(
         raise UnauthorizedError("Invalid or expired MFA challenge") from exc
 
     await _rate_limit(
-        request,
-        f"mfa:user:{user_id}", settings.totp_rate_limit_per_minute
+        request, f"mfa:user:{user_id}", settings.totp_rate_limit_per_minute
     )
     user = await db.get(User, user_id)
     if (
@@ -195,7 +214,11 @@ async def disable(
         delete(MfaRecoveryCode).where(MfaRecoveryCode.user_id == current_user.id)
     )
     record_audit(
-        db, action="mfa.disable", outcome="success", user_id=current_user.id, request=request
+        db,
+        action="mfa.disable",
+        outcome="success",
+        user_id=current_user.id,
+        request=request,
     )
     await db.commit()
     return MessageResponse(message="Multi-factor authentication disabled.")
