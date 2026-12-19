@@ -180,6 +180,7 @@ def test_mfa_challenge_revokes_a_preexisting_refresh_cookie(client: TestClient) 
         stored = db.query(RefreshToken).filter_by(jti=claims["jti"]).one()
         assert stored.revoked_at is not None
 
+
 def test_recovery_code_is_consumed_once_during_mfa_login(
     client: TestClient,
 ) -> None:
@@ -342,7 +343,6 @@ def test_oidc_login_uses_state_nonce_pkce_and_issuer_validation(
     assert replay.status_code == 401
 
 
-
 def test_oidc_login_for_mfa_enabled_identity_returns_mfa_challenge(
     client: TestClient,
 ) -> None:
@@ -387,6 +387,7 @@ def test_oidc_login_for_mfa_enabled_identity_returns_mfa_challenge(
         json={"mfa_token": challenge["mfa_token"], "code": code},
     )
     assert verified.status_code == 200, verified.text
+
 
 def test_oidc_email_collision_never_silently_links_local_account(
     client: TestClient,
