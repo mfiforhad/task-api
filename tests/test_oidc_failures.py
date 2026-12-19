@@ -11,8 +11,6 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
-from tests.conftest import TEST_PASSWORD
-
 
 class FailureModeOIDCClient:
     """Small provider double with controllable discovery, JWKS, and token failures."""
