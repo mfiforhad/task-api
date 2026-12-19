@@ -306,7 +306,9 @@ async def oauth_callback(
 ) -> TokenResponse | MessageResponse | MfaChallengeResponse:
     issuer, client_id, client_secret, redirect_uri = _oidc_configured(settings)
     if request.cookies.get("oidc_state") != state:
-        raise UnauthorizedError("OIDC browser state cookie is missing or does not match")
+        raise UnauthorizedError(
+            "OIDC browser state cookie is missing or does not match"
+        )
     ip = request.client.host if request.client else "unknown"
     retry_after = await request.app.state.rate_limiter.hit(
         f"oauth:callback:{ip}", 20, window_seconds=60
