@@ -29,7 +29,9 @@ class User(Base):
     __tablename__ = "users"
     __table_args__ = (
         Index("uq_users_email_lower", text("lower(email)"), unique=True),
-        UniqueConstraint("oauth_issuer", "oauth_subject", name="uq_users_oauth_identity"),
+        UniqueConstraint(
+            "oauth_issuer", "oauth_subject", name="uq_users_oauth_identity"
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -59,7 +61,9 @@ class User(Base):
         Boolean, default=False, server_default=text("false"), nullable=False
     )
     totp_last_used_step: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    reauthenticated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reauthenticated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     oauth_issuer: Mapped[str | None] = mapped_column(Text, nullable=True)
     oauth_subject: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
