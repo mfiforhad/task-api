@@ -337,12 +337,28 @@ def test_oidc_login_uses_state_nonce_pkce_and_issuer_validation(
     assert callback.status_code == 200, callback.text
     assert callback.json()["access_token"]
     assert client.cookies.get("refresh_token")
+    assert client.cookies.get("oidc_state") is None
 
     replay = client.get(
         "/api/v1/auth/oauth/callback",
         params={"code": "authorization-code", "state": state},
     )
     assert replay.status_code == 401
+
+
+def test_oidc_callback_requires_browser_bound_state_cookie(client: TestClient) -> None:
+    fake = FakeOIDCClient(
+        "https://issuer.example", email="oidc-user@example.com", subject="oidc-sub-cookie"
+    )
+    _configure_oidc(client, fake)
+    state = _start_oidc(client, fake)
+    client.cookies.delete("oidc_state")
+
+    callback = client.get(
+        "/api/v1/auth/oauth/callback",
+        params={"code": "authorization-code", "state": state},
+    )
+    assert callback.status_code == 401
 
 
 def test_totp_step_is_consumed_atomically_across_concurrent_sessions(
