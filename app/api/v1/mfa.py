@@ -206,7 +206,9 @@ async def disable(
     current_user.reauthenticated_at = None
     await db.execute(
         update(RefreshToken)
-        .where(RefreshToken.user_id == current_user.id, RefreshToken.revoked_at.is_(None))
+        .where(
+            RefreshToken.user_id == current_user.id, RefreshToken.revoked_at.is_(None)
+        )
         .values(revoked_at=datetime.now(UTC))
     )
     _clear_refresh_cookie(response)
