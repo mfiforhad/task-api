@@ -74,7 +74,9 @@ class OAuthState(Base):
     nonce: Mapped[str] = mapped_column(String(128), nullable=False)
     code_verifier_ciphertext: Mapped[str] = mapped_column(String(500), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, index=True,
+        DateTime(timezone=True),
+        nullable=False,
+        index=True,
     )
     consumed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
