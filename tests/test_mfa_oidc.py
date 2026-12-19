@@ -46,6 +46,7 @@ def test_blank_optional_mfa_and_oidc_settings_are_treated_as_unconfigured() -> N
     assert settings.oidc_client_secret is None
     assert settings.oidc_redirect_uri is None
 
+
 def _enable_totp_encryption(client: TestClient) -> None:
     key = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
     client.app.state.settings = client.app.state.settings.model_copy(
