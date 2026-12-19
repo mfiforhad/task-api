@@ -43,7 +43,9 @@ def _set_mfa_user(client: TestClient, secret: str) -> None:
     with sync_session_factory() as db:
         user = db.get(User, _admin_id(client))
         assert user is not None
-        user.totp_secret_ciphertext = encrypt_totp_secret(secret, client.app.state.settings)
+        user.totp_secret_ciphertext = encrypt_totp_secret(
+            secret, client.app.state.settings
+        )
         user.totp_enabled = True
         user.totp_last_used_step = None
         db.commit()
@@ -122,7 +124,9 @@ def test_password_login_requires_mfa_and_challenge_is_one_use(
 
 
 
-def test_mfa_setup_enable_encrypts_secret_and_revokes_existing_refresh_sessions(client: TestClient) -> None:
+def test_mfa_setup_enable_encrypts_secret_and_revokes_existing_refresh_sessions(
+    client: TestClient,
+) -> None:
     _enable_totp_encryption(client)
     user_id = _admin_id(client)
     setup = client.post("/api/v1/auth/mfa/setup")
@@ -141,12 +145,20 @@ def test_mfa_setup_enable_encrypts_secret_and_revokes_existing_refresh_sessions(
         user = db.get(User, user_id)
         assert user is not None and user.totp_enabled
         assert user.totp_secret_ciphertext != secret
-        assert decrypt_totp_secret(user.totp_secret_ciphertext, client.app.state.settings) == secret
+        assert (
+            decrypt_totp_secret(user.totp_secret_ciphertext, client.app.state.settings)
+            == secret
+        )
         assert db.query(MfaRecoveryCode).filter_by(user_id=user_id).count() == 10
-        assert db.query(RefreshToken).filter(
-            RefreshToken.user_id == user_id,
-            RefreshToken.revoked_at.is_(None),
-        ).count() == 0
+        assert (
+            db.query(RefreshToken)
+            .filter(
+                RefreshToken.user_id == user_id,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .count()
+            == 0
+        )
 
 
 def test_mfa_challenge_revokes_a_preexisting_refresh_cookie(client: TestClient) -> None:
@@ -194,7 +206,9 @@ def test_recovery_code_is_consumed_once_during_mfa_login(
     assert verified.status_code == 200, verified.text
 
     with sync_session_factory() as db:
-        row = db.scalar(select(MfaRecoveryCode).where(MfaRecoveryCode.code_hash.is_not(None)))
+        row = db.scalar(
+            select(MfaRecoveryCode).where(MfaRecoveryCode.code_hash.is_not(None))
+        )
         assert row is not None and row.used_at is not None
 
 
@@ -223,7 +237,9 @@ class FakeOIDCClient:
         self.email = email
         self.subject = subject
         self.nonce = ""
-        self.private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.private_key = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
         self.public_jwk = json.loads(
             jwt.algorithms.RSAAlgorithm.to_jwk(self.private_key.public_key())
         )
@@ -249,7 +265,9 @@ class FakeOIDCClient:
             )
         return httpx.Response(404, request=httpx.Request("GET", url))
 
-    async def post(self, url: str, *, data: dict, auth: tuple, headers: dict) -> httpx.Response:
+    async def post(
+        self, url: str, *, data: dict, auth: tuple, headers: dict
+    ) -> httpx.Response:
         now = datetime.now(UTC)
         claims = {
             "iss": self.issuer,
@@ -326,7 +344,9 @@ def test_oidc_login_uses_state_nonce_pkce_and_issuer_validation(
 
 
 
-def test_oidc_login_for_mfa_enabled_identity_returns_mfa_challenge(client: TestClient) -> None:
+def test_oidc_login_for_mfa_enabled_identity_returns_mfa_challenge(
+    client: TestClient,
+) -> None:
     _enable_totp_encryption(client)
     issuer = "https://issuer.example"
     secret = new_totp_secret()
@@ -339,13 +359,17 @@ def test_oidc_login_for_mfa_enabled_identity_returns_mfa_challenge(client: TestC
             is_active=True,
             oauth_issuer=issuer,
             oauth_subject="oidc-mfa-subject",
-            totp_secret_ciphertext=encrypt_totp_secret(secret, client.app.state.settings),
+            totp_secret_ciphertext=encrypt_totp_secret(
+                secret, client.app.state.settings
+            ),
             totp_enabled=True,
         )
         db.add(user)
         db.commit()
 
-    fake = FakeOIDCClient(issuer, email="oidc-mfa@example.com", subject="oidc-mfa-subject")
+    fake = FakeOIDCClient(
+        issuer, email="oidc-mfa@example.com", subject="oidc-mfa-subject"
+    )
     _configure_oidc(client, fake)
     state = _start_oidc(client, fake)
     callback = client.get(
@@ -403,7 +427,9 @@ def test_oauth_account_link_requires_recent_reauthentication(
     client: TestClient,
 ) -> None:
     fake = FakeOIDCClient(
-        "https://issuer.example", email="admin@example.com", subject="admin-provider-sub"
+        "https://issuer.example",
+        email="admin@example.com",
+        subject="admin-provider-sub",
     )
     _configure_oidc(client, fake)
     admin_id = _admin_id(client)
@@ -439,7 +465,9 @@ def test_oauth_link_rejects_provider_identity_owned_by_another_account(
     client: TestClient,
 ) -> None:
     fake = FakeOIDCClient(
-        "https://issuer.example", email="someone@example.com", subject="already-owned-sub"
+        "https://issuer.example",
+        email="someone@example.com",
+        subject="already-owned-sub",
     )
     _configure_oidc(client, fake)
     admin_id = _admin_id(client)
