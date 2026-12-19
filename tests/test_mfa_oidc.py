@@ -6,6 +6,7 @@ import json
 import secrets
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from uuid import UUID
 
@@ -16,6 +17,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import select
 
+from app.api.v1.oauth import EMAIL_ADAPTER
 from app.core.config import Settings
 from app.core.mfa import (
     decrypt_totp_secret,
@@ -251,10 +253,18 @@ def test_reauthentication_requires_password_and_mfa_when_enabled(
 
 
 class FakeOIDCClient:
-    def __init__(self, issuer: str, *, email: str, subject: str) -> None:
+    def __init__(
+        self,
+        issuer: str,
+        *,
+        email: str,
+        subject: str,
+        email_verified: bool = True,
+    ) -> None:
         self.issuer = issuer
         self.email = email
         self.subject = subject
+        self.email_verified = email_verified
         self.nonce = ""
         self.private_key = rsa.generate_private_key(
             public_exponent=65537, key_size=2048
@@ -296,7 +306,7 @@ class FakeOIDCClient:
             "exp": int((now + timedelta(minutes=5)).timestamp()),
             "nonce": self.nonce,
             "email": self.email,
-            "email_verified": True,
+            "email_verified": self.email_verified,
             "name": "OIDC Test User",
         }
         token = jwt.encode(
@@ -570,3 +580,66 @@ def test_oauth_link_rejects_provider_identity_owned_by_another_account(
         params={"code": "authorization-code", "state": state},
     )
     assert callback.status_code == 409
+
+
+def test_keycloak_fixture_emails_pass_application_validation() -> None:
+    realm_path = (
+        Path(__file__).resolve().parents[1]
+        / "infra"
+        / "keycloak"
+        / "realm"
+        / "task-api-realm.json"
+    )
+    realm = json.loads(realm_path.read_text(encoding="utf-8"))
+    emails = [user["email"] for user in realm["users"]]
+    assert emails
+    for email in emails:
+        assert str(EMAIL_ADAPTER.validate_python(email)) == email
+
+
+def test_oidc_callback_rejects_invalid_provider_email(client: TestClient) -> None:
+    fake = FakeOIDCClient(
+        "https://issuer.example",
+        email="oidc-test@example.test",
+        subject="invalid-email-subject",
+    )
+    _configure_oidc(client, fake)
+    state = _start_oidc(client, fake)
+
+    callback = client.get(
+        "/api/v1/auth/oauth/callback",
+        params={"code": "authorization-code", "state": state},
+    )
+    assert callback.status_code == 401
+    assert callback.json()["detail"] == "Provider email is invalid"
+    with sync_session_factory() as db:
+        assert (
+            db.query(User).filter_by(oauth_subject="invalid-email-subject").count() == 0
+        )
+
+
+def test_oidc_callback_rejects_unverified_provider_email(
+    client: TestClient,
+) -> None:
+    fake = FakeOIDCClient(
+        "https://issuer.example",
+        email="unverified@example.com",
+        subject="unverified-email-subject",
+        email_verified=False,
+    )
+    _configure_oidc(client, fake)
+    state = _start_oidc(client, fake)
+
+    callback = client.get(
+        "/api/v1/auth/oauth/callback",
+        params={"code": "authorization-code", "state": state},
+    )
+    assert callback.status_code == 401
+    assert callback.json()["detail"] == (
+        "A verified provider email is required for new accounts"
+    )
+    with sync_session_factory() as db:
+        assert (
+            db.query(User).filter_by(oauth_subject="unverified-email-subject").count()
+            == 0
+        )

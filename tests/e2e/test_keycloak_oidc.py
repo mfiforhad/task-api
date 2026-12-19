@@ -57,7 +57,7 @@ def test_keycloak_authorization_code_pkce_login_and_state_replay() -> None:
                 headers={"Authorization": f"Bearer {access_token}"},
             )
             assert me.status == 200, me.text()
-            assert me.json()["email"] == "oidc-test@example.test"
+            assert me.json()["email"] == "oidc-test@example.com"
 
             refresh_cookie = next(
                 (

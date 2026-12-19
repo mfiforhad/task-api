@@ -42,7 +42,7 @@
     {
       "username": "oidc-test",
       "enabled": true,
-      "email": "oidc-test@example.test",
+      "email": "oidc-test@example.com",
       "emailVerified": true,
       "firstName": "OIDC",
       "lastName": "Integration Test",
