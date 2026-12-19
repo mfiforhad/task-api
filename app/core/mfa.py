@@ -16,7 +16,9 @@ from app.core.config import Settings
 
 def _decode_key(value: str) -> bytes:
     try:
-        key = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+        key = base64.b64decode(
+            value + "=" * (-len(value) % 4), altchars=b"-_", validate=True
+        )
     except (ValueError, base64.binascii.Error) as exc:
         raise ValueError("TOTP_ENCRYPTION_KEY must be valid URL-safe Base64") from exc
     if len(key) != 32:
@@ -82,7 +84,13 @@ def matching_totp_step(secret: str, code: str, now: float | None = None) -> int 
 def provisioning_uri(secret: str, email: str, issuer: str = "Task API") -> str:
     label = quote(f"{issuer}:{email}", safe="")
     query = urlencode(
-        {"secret": secret, "issuer": issuer, "algorithm": "SHA1", "digits": 6, "period": 30}
+        {
+            "secret": secret,
+            "issuer": issuer,
+            "algorithm": "SHA1",
+            "digits": 6,
+            "period": 30,
+        }
     )
     return f"otpauth://totp/{label}?{query}"
 
@@ -102,7 +110,9 @@ def encrypt_code_verifier(verifier: str, settings: Settings) -> str:
     ciphertext = AESGCM(_oauth_encryption_key(settings)).encrypt(
         nonce, verifier.encode("ascii"), b"task-api:oauth-pkce:v1"
     )
-    return "v1." + base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii").rstrip("=")
+    return "v1." + base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii").rstrip(
+        "="
+    )
 
 
 def decrypt_code_verifier(envelope: str, settings: Settings) -> str:
@@ -114,6 +124,8 @@ def decrypt_code_verifier(envelope: str, settings: Settings) -> str:
     )
     if len(raw) <= 12:
         raise ValueError("Invalid OAuth verifier ciphertext")
-    return AESGCM(_oauth_encryption_key(settings)).decrypt(
-        raw[:12], raw[12:], b"task-api:oauth-pkce:v1"
-    ).decode("ascii")
+    return (
+        AESGCM(_oauth_encryption_key(settings))
+        .decrypt(raw[:12], raw[12:], b"task-api:oauth-pkce:v1")
+        .decode("ascii")
+    )
