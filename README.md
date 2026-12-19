@@ -73,6 +73,13 @@ algorithm or advanced federation feature. Existing accounts are never silently l
 email: sign in locally, complete recent re-authentication, then explicitly start the link
 flow. OIDC users with MFA enabled must also complete the local MFA challenge.
 
+Provider discovery, token-exchange, and JWKS retrieval outages are reported as upstream
+gateway failures (HTTP 502). Invalid ID tokens, unsupported signing algorithms, and
+unknown signing keys are rejected as authentication failures (HTTP 401). The unit/API
+suite includes provider-failure simulations in `tests/test_oidc_failures.py`; these do
+not replace testing key rollover and outage behavior against the actual deployment
+provider.
+
 #### Run the real Keycloak integration locally
 
 The repository includes a disposable Keycloak realm for interoperability testing. It
