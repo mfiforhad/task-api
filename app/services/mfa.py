@@ -10,9 +10,7 @@ from app.models.security import MfaChallenge, MfaRecoveryCode
 from app.models.user import User
 
 
-async def consume_totp_step(
-    db: AsyncSession, user_id: UUID, step: int
-) -> bool:
+async def consume_totp_step(db: AsyncSession, user_id: UUID, step: int) -> bool:
     consumed_id = await db.scalar(
         update(User)
         .where(
@@ -28,9 +26,7 @@ async def consume_totp_step(
     return consumed_id is not None
 
 
-async def consume_recovery_code(
-    db: AsyncSession, user_id: UUID, raw_code: str
-) -> bool:
+async def consume_recovery_code(db: AsyncSession, user_id: UUID, raw_code: str) -> bool:
     rows = (
         await db.scalars(
             select(MfaRecoveryCode).where(
