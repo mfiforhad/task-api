@@ -306,7 +306,9 @@ async def verify_email(
 
 
 @router.post(
-    "/login", response_model=TokenResponse | MfaChallengeResponse, summary="Exchange credentials for tokens"
+    "/login",
+    response_model=TokenResponse | MfaChallengeResponse,
+    summary="Exchange credentials for tokens",
 )
 async def login(
     payload: LoginRequest,
@@ -422,7 +424,9 @@ async def reauthenticate(
         (f"reauth:ip:{ip}", settings.login_rate_limit_per_minute),
         (f"reauth:user:{current_user.id}", settings.totp_rate_limit_per_minute),
     ):
-        retry_after = await request.app.state.rate_limiter.hit(key, limit, window_seconds=60)
+        retry_after = await request.app.state.rate_limiter.hit(
+            key, limit, window_seconds=60
+        )
         if retry_after is not None:
             raise TooManyRequestsError(
                 "Too many re-authentication attempts. Try again later.",
@@ -433,7 +437,11 @@ async def reauthenticate(
         verify_password, payload.password, current_user.hashed_password
     ):
         record_audit(
-            db, action="auth.reauthenticate", outcome="failed", user_id=current_user.id, request=request
+            db,
+            action="auth.reauthenticate",
+            outcome="failed",
+            user_id=current_user.id,
+            request=request,
         )
         await db.commit()
         raise UnauthorizedError("Re-authentication failed")
@@ -448,7 +456,9 @@ async def reauthenticate(
         if step is not None:
             consumed = await consume_totp_step(db, current_user.id, step)
         else:
-            consumed = await consume_recovery_code(db, current_user.id, payload.mfa_code)
+            consumed = await consume_recovery_code(
+                db, current_user.id, payload.mfa_code
+            )
         if not consumed:
             raise UnauthorizedError("MFA code is invalid or already used")
     elif payload.mfa_code is not None:
@@ -456,7 +466,11 @@ async def reauthenticate(
 
     current_user.reauthenticated_at = _now()
     record_audit(
-        db, action="auth.reauthenticate", outcome="success", user_id=current_user.id, request=request
+        db,
+        action="auth.reauthenticate",
+        outcome="success",
+        user_id=current_user.id,
+        request=request,
     )
     await db.commit()
     return MessageResponse(message="Re-authentication valid for five minutes.")
