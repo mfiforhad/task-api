@@ -34,6 +34,14 @@ router = APIRouter(prefix="/auth/oauth", tags=["auth"])
 EMAIL_ADAPTER = TypeAdapter(EmailStr)
 
 
+
+def _oidc_callback_path(settings: Settings) -> str:
+    return f"{settings.api_v1_prefix.rstrip('/')}/auth/oauth/callback"
+
+
+def _clear_oidc_state_cookie(response: Response, settings: Settings) -> None:
+    response.delete_cookie("oidc_state", path=_oidc_callback_path(settings))
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -158,9 +166,20 @@ async def _start_authorization(
             "code_challenge_method": "S256",
         }
     )
-    return RedirectResponse(
+    redirect = RedirectResponse(
         f"{metadata['authorization_endpoint']}?{query}", status_code=302
     )
+    # Bind the one-time state value to this browser to prevent login CSRF.
+    redirect.set_cookie(
+        "oidc_state",
+        state,
+        max_age=settings.oauth_state_ttl_seconds,
+        httponly=True,
+        secure=settings.secure_cookies,
+        samesite="lax",
+        path=_oidc_callback_path(settings),
+    )
+    return redirect
 
 
 @router.get("/login", include_in_schema=True)
@@ -286,6 +305,8 @@ async def oauth_callback(
     state: str = Query(min_length=20, max_length=256),
 ) -> TokenResponse | MessageResponse | MfaChallengeResponse:
     issuer, client_id, client_secret, redirect_uri = _oidc_configured(settings)
+    if request.cookies.get("oidc_state") != state:
+        raise UnauthorizedError("OIDC browser state cookie is missing or does not match")
     ip = request.client.host if request.client else "unknown"
     retry_after = await request.app.state.rate_limiter.hit(
         f"oauth:callback:{ip}", 20, window_seconds=60
@@ -368,6 +389,7 @@ async def oauth_callback(
             raise ConflictError(
                 "Provider identity is already linked to another account"
             ) from None
+        _clear_oidc_state_cookie(response, settings)
         return MessageResponse(message="External identity linked.")
 
     if linked is None:
@@ -414,7 +436,7 @@ async def oauth_callback(
         raise UnauthorizedError("Account is not available")
 
     if linked.totp_enabled:
-        return await _create_mfa_challenge_response(
+        challenge_response = await _create_mfa_challenge_response(
             db=db,
             user=linked,
             request=request,
@@ -422,6 +444,8 @@ async def oauth_callback(
             settings=settings,
             audit_outcome="mfa_required_oidc",
         )
+        _clear_oidc_state_cookie(response, settings)
+        return challenge_response
 
     access_token, _ = create_access_token(str(linked.id), linked.role, settings)
     refresh_token = _store_refresh_token(
@@ -436,4 +460,5 @@ async def oauth_callback(
     )
     await db.commit()
     _set_refresh_cookie(response, refresh_token, settings)
+    _clear_oidc_state_cookie(response, settings)
     return _token_response(linked, access_token, settings)
