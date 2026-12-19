@@ -134,6 +134,19 @@ class Settings(BaseSettings):
     def test_async_database_url(self) -> str:
         return _async_database_url(self.test_database_url)
 
+    @field_validator(
+        "totp_encryption_key",
+        "oidc_issuer",
+        "oidc_client_id",
+        "oidc_client_secret",
+        "oidc_redirect_uri",
+        mode="before",
+    )
+    @classmethod
+    def normalize_empty_auth_settings(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
     @field_validator("log_level")
     @classmethod
     def normalize_log_level(cls, value: str) -> str:
