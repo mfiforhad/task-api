@@ -144,8 +144,8 @@ def test_oidc_jwks_outage_rejects_id_token(client: TestClient) -> None:
     state, code = _start_login(client, provider)
 
     response = _callback(client, state, code)
-    assert response.status_code == 401
-    assert response.json()["detail"] == "OIDC ID token is invalid"
+    assert response.status_code == 502
+    assert response.json()["detail"] == "OIDC signing key retrieval failed"
 
 
 def test_oidc_unknown_signing_key_is_rejected(client: TestClient) -> None:
