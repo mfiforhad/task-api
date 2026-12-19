@@ -193,6 +193,44 @@ async def verify(
     return _token_response(user, access_token, settings)
 
 
+@router.post("/recovery-codes/regenerate")
+async def regenerate_recovery_codes(
+    request: Request,
+    current_user: RecentReauthenticatedUser,
+    db: DbSession,
+    settings: SettingsDep,
+) -> dict[str, list[str]]:
+    if not current_user.totp_enabled:
+        raise ConflictError("MFA is not enabled")
+
+    ip = request.client.host if request.client else "unknown"
+    await _rate_limit(
+        request,
+        f"mfa:recovery-codes:{current_user.id}:{ip}",
+        settings.totp_rate_limit_per_minute,
+    )
+
+    # A fresh password + MFA proof authorizes exactly one sensitive operation.
+    current_user.reauthenticated_at = None
+    await db.execute(
+        delete(MfaRecoveryCode).where(MfaRecoveryCode.user_id == current_user.id)
+    )
+    codes = new_recovery_codes()
+    for code in codes:
+        code_hash = await run_in_threadpool(hash_password, code)
+        db.add(MfaRecoveryCode(user_id=current_user.id, code_hash=code_hash))
+
+    record_audit(
+        db,
+        action="mfa.recovery_codes.regenerate",
+        outcome="success",
+        user_id=current_user.id,
+        request=request,
+    )
+    await db.commit()
+    return {"recovery_codes": codes}
+
+
 @router.post("/disable", response_model=MessageResponse)
 async def disable(
     request: Request,
