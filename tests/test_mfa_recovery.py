@@ -74,9 +74,7 @@ def test_recovery_code_regeneration_replaces_codes_and_requires_fresh_mfa_proof(
 
     with sync_session_factory() as db:
         assert (
-            db.query(MfaRecoveryCode)
-            .filter(MfaRecoveryCode.user_id == user_id)
-            .count()
+            db.query(MfaRecoveryCode).filter(MfaRecoveryCode.user_id == user_id).count()
             == 10
         )
         user = db.get(User, user_id)
