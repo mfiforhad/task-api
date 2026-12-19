@@ -1,4 +1,5 @@
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
@@ -95,6 +96,22 @@ async def get_current_user(
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+def require_recent_reauthentication(current_user: CurrentUser) -> User:
+    authenticated_at = current_user.reauthenticated_at
+    now = datetime.now(UTC)
+    if (
+        authenticated_at is None
+        or authenticated_at.tzinfo is None
+        or authenticated_at > now
+        or now - authenticated_at > timedelta(minutes=5)
+    ):
+        raise ForbiddenError("Recent password and MFA re-authentication required")
+    return current_user
+
+
+RecentReauthenticatedUser = Annotated[User, Depends(require_recent_reauthentication)]
 
 
 async def enforce_import_rate_limit(

@@ -18,6 +18,7 @@ DUMMY_HASH = password_hash.hash("dummy-password-for-timing-equalisation")
 
 ACCESS_TOKEN = "access"
 REFRESH_TOKEN = "refresh"
+MFA_TOKEN = "mfa"
 
 
 def hash_password(password: str) -> str:
@@ -85,6 +86,18 @@ def create_access_token(
         algorithm="HS256",
     )
     return token, expires_at
+
+
+def create_mfa_token(user_id: str, settings: Settings) -> tuple[str, str, datetime]:
+    now = datetime.now(UTC)
+    expires_at = now + timedelta(minutes=5)
+    jti = secrets.token_urlsafe(24)
+    token = jwt.encode(
+        _claims(settings, user_id, MFA_TOKEN, jti, now, expires_at),
+        settings.secret_key.get_secret_value(),
+        algorithm="HS256",
+    )
+    return token, jti, expires_at
 
 
 def create_refresh_token(user_id: str, settings: Settings) -> tuple[str, str, datetime]:

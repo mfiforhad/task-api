@@ -8,6 +8,8 @@ from app.api.v1 import (
     imports,
     integrations,
     jobs,
+    mfa,
+    oauth,
     search,
     tasks,
     users,
@@ -17,6 +19,8 @@ from app.api.v1 import (
 router = APIRouter()
 router.include_router(health.router)
 router.include_router(auth.router)
+router.include_router(mfa.router)
+router.include_router(oauth.router)
 router.include_router(users.router)
 router.include_router(tasks.router)
 router.include_router(attachments.router)
