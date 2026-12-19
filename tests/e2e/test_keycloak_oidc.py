@@ -28,7 +28,10 @@ def test_keycloak_authorization_code_pkce_login_and_state_replay() -> None:
         context = browser.new_context()
         page = context.new_page()
         try:
-            page.goto(f"{base_url}/api/v1/auth/oauth/login", wait_until="domcontentloaded")
+            page.goto(
+                f"{base_url}/api/v1/auth/oauth/login",
+                wait_until="domcontentloaded",
+            )
             assert "/realms/task-api/protocol/openid-connect/auth" in page.url, (
                 "Task API did not redirect to the configured Keycloak realm; "
                 f"current URL: {page.url}"
@@ -37,28 +40,36 @@ def test_keycloak_authorization_code_pkce_login_and_state_replay() -> None:
             page.locator("#username").fill(username)
             page.locator("#password").fill(password)
             page.locator("#kc-login").click()
+            callback_url = f"{base_url}/api/v1/auth/oauth/callback"
             page.wait_for_url(
-                re.compile(re.escape(f"{base_url}/api/v1/auth/oauth/callback") + r"\?.*"),
+                re.compile(re.escape(callback_url) + r"\?.*"),
                 timeout=30_000,
             )
             page.wait_for_load_state("domcontentloaded")
 
-            assert page.url.startswith(f"{base_url}/api/v1/auth/oauth/callback")
+            assert page.url.startswith(callback_url)
             payload = json.loads(page.locator("body").inner_text())
-            assert isinstance(payload.get("access_token"), str) and payload["access_token"]
+            access_token = payload.get("access_token")
+            assert isinstance(access_token, str) and access_token
 
             me = page.request.get(
                 f"{base_url}/api/v1/auth/me",
-                headers={"Authorization": f"Bearer {payload['access_token']}"},
+                headers={"Authorization": f"Bearer {access_token}"},
             )
             assert me.status == 200, me.text()
             assert me.json()["email"] == "oidc-test@example.test"
 
             refresh_cookie = next(
-                (cookie for cookie in context.cookies() if cookie["name"] == "refresh_token"),
+                (
+                    cookie
+                    for cookie in context.cookies()
+                    if cookie["name"] == "refresh_token"
+                ),
                 None,
             )
-            assert refresh_cookie is not None, "successful OIDC login did not set refresh cookie"
+            assert refresh_cookie is not None, (
+                "successful OIDC login did not set refresh cookie"
+            )
             assert refresh_cookie["httpOnly"] is True
 
             # The callback state is one-use; reloading the same callback must not
