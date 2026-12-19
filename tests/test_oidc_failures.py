@@ -33,9 +33,7 @@ class FailureModeOIDCClient:
         self.public_jwk = json.loads(
             jwt.algorithms.RSAAlgorithm.to_jwk(self.private_key.public_key())
         )
-        self.public_jwk.update(
-            {"kid": "current-key", "use": "sig", "alg": "RS256"}
-        )
+        self.public_jwk.update({"kid": "current-key", "use": "sig", "alg": "RS256"})
 
     async def get(self, url: str) -> httpx.Response:
         request = httpx.Request("GET", url)
