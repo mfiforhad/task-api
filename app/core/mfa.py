@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import os
@@ -19,7 +20,7 @@ def _decode_key(value: str) -> bytes:
         key = base64.b64decode(
             value + "=" * (-len(value) % 4), altchars=b"-_", validate=True
         )
-    except (ValueError, base64.binascii.Error) as exc:
+    except (ValueError, binascii.Error) as exc:
         raise ValueError("TOTP_ENCRYPTION_KEY must be valid URL-safe Base64") from exc
     if len(key) != 32:
         raise ValueError("TOTP_ENCRYPTION_KEY must decode to exactly 32 bytes")
