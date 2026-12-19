@@ -345,7 +345,6 @@ def test_oidc_login_uses_state_nonce_pkce_and_issuer_validation(
     assert replay.status_code == 401
 
 
-
 def test_totp_step_is_consumed_atomically_across_concurrent_sessions(
     client: TestClient,
 ) -> None:
