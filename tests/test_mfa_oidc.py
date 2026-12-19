@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import secrets
@@ -25,6 +26,7 @@ from app.core.mfa import (
 )
 from app.core.security import REFRESH_TOKEN, decode_token, hash_password
 from app.models import MfaRecoveryCode, RefreshToken, User
+from app.services.mfa import consume_recovery_code, consume_totp_step
 from tests.conftest import TEST_PASSWORD, sync_session_factory
 
 
@@ -341,6 +343,47 @@ def test_oidc_login_uses_state_nonce_pkce_and_issuer_validation(
         params={"code": "authorization-code", "state": state},
     )
     assert replay.status_code == 401
+
+
+
+def test_totp_step_is_consumed_atomically_across_concurrent_sessions(
+    client: TestClient,
+) -> None:
+    user_id = _admin_id(client)
+
+    async def consume() -> bool:
+        async with TestingSessionLocal() as db:
+            result = await consume_totp_step(db, user_id, 123456)
+            await db.commit()
+            return result
+
+    async def run_concurrently() -> list[bool]:
+        return await asyncio.gather(consume(), consume())
+
+    results = asyncio.run(run_concurrently())
+    assert sorted(results) == [False, True]
+
+
+def test_recovery_code_is_consumed_atomically_across_concurrent_sessions(
+    client: TestClient,
+) -> None:
+    raw_code = "parallel-recovery-code-123"
+    user_id = _admin_id(client)
+    with sync_session_factory() as db:
+        db.add(MfaRecoveryCode(user_id=user_id, code_hash=hash_password(raw_code)))
+        db.commit()
+
+    async def consume() -> bool:
+        async with TestingSessionLocal() as db:
+            result = await consume_recovery_code(db, user_id, raw_code)
+            await db.commit()
+            return result
+
+    async def run_concurrently() -> list[bool]:
+        return await asyncio.gather(consume(), consume())
+
+    results = asyncio.run(run_concurrently())
+    assert sorted(results) == [False, True]
 
 
 def test_oidc_login_for_mfa_enabled_identity_returns_mfa_challenge(
