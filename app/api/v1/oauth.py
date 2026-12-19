@@ -34,13 +34,13 @@ router = APIRouter(prefix="/auth/oauth", tags=["auth"])
 EMAIL_ADAPTER = TypeAdapter(EmailStr)
 
 
-
 def _oidc_callback_path(settings: Settings) -> str:
     return f"{settings.api_v1_prefix.rstrip('/')}/auth/oauth/callback"
 
 
 def _clear_oidc_state_cookie(response: Response, settings: Settings) -> None:
     response.delete_cookie("oidc_state", path=_oidc_callback_path(settings))
+
 
 def _now() -> datetime:
     return datetime.now(UTC)
