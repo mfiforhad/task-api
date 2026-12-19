@@ -1,0 +1,58 @@
+{
+  "realm": "task-api",
+  "enabled": true,
+  "displayName": "Task API Local Development",
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "clients": [
+    {
+      "clientId": "task-api-local",
+      "name": "Task API local development",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "task-api-local-dev-secret",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [
+        "http://localhost:8000/api/v1/auth/oauth/callback"
+      ],
+      "webOrigins": [
+        "http://localhost:8000"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://localhost:8000/*"
+      },
+      "defaultClientScopes": [
+        "web-origins",
+        "acr",
+        "profile",
+        "roles",
+        "email"
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "oidc-test",
+      "enabled": true,
+      "email": "oidc-test@example.test",
+      "emailVerified": true,
+      "firstName": "OIDC",
+      "lastName": "Integration Test",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "local-only-oidc-password",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}

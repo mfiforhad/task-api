@@ -73,6 +73,69 @@ algorithm or advanced federation feature. Existing accounts are never silently l
 email: sign in locally, complete recent re-authentication, then explicitly start the link
 flow. OIDC users with MFA enabled must also complete the local MFA challenge.
 
+#### Run the real Keycloak integration locally
+
+The repository includes a disposable Keycloak realm for interoperability testing. It
+contains a test-only client secret and test account; never reuse either in a deployed
+environment.
+
+1. Start Keycloak from the repository root:
+
+   ```bash
+   docker compose --profile identity up -d keycloak
+   ```
+
+   Wait for http://localhost:8080 to become available. The realm import creates the
+   `task-api` realm, confidential client `task-api-local`, and a test-only user.
+
+2. Put these local-only values in your untracked `.env` file (not in source control):
+
+   ```dotenv
+   OIDC_ISSUER=http://localhost:8080/realms/task-api
+   OIDC_CLIENT_ID=task-api-local
+   OIDC_CLIENT_SECRET=task-api-local-dev-secret
+   OIDC_REDIRECT_URI=http://localhost:8000/api/v1/auth/oauth/callback
+   ```
+
+   The callback URL must match the Keycloak client's registered redirect URI exactly.
+   For this local profile, run the API on the host at port 8000 so the browser and API
+   resolve the same issuer URL. For a containerized deployment, configure an issuer URL
+   reachable by both the browser and the API, with a consistent issuer value in discovery
+   metadata and ID tokens.
+
+3. Start the API with that `.env` configuration, then install the Playwright browser:
+
+   ```bash
+   uv sync
+   uv run playwright install chromium
+   ```
+
+4. Run the opt-in end-to-end test:
+
+   ```bash
+   RUN_KEYCLOAK_E2E=1 uv run pytest -m e2e tests/e2e/test_keycloak_oidc.py -q
+   ```
+
+   PowerShell:
+
+   ```powershell
+   $env:RUN_KEYCLOAK_E2E = "1"
+   uv run pytest -m e2e tests/e2e/test_keycloak_oidc.py -q
+   Remove-Item Env:RUN_KEYCLOAK_E2E
+   ```
+
+   The test follows the real browser redirect, signs in with the imported test user,
+   verifies the returned Task API access token against `/auth/me`, checks the HttpOnly
+   refresh cookie, and confirms that replaying the callback is rejected. The test is
+   skipped unless explicitly enabled.
+
+The automated Keycloak test covers a real authorization-code/PKCE login and one-use
+callback state. It does not by itself certify production readiness, provider outage
+behavior, signing-key rollover under live rotation, external-account recovery policy,
+or deployment secret management. Before production, use a separate provider client and
+realm, HTTPS callback URLs, unique secrets, tested backup/rotation procedures, and
+provider-specific operational monitoring.
+
 For local development, leave all OIDC settings blank unless testing against a real
 provider. Never commit production secrets or use a development encryption key in
 production. Provider integration, JWKS key rollover, and deployment-specific callback
