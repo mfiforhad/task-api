@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import select
 
+from app.core.config import Settings
 from app.core.mfa import (
     decrypt_totp_secret,
     encrypt_totp_secret,
@@ -29,6 +30,21 @@ from app.models import MfaRecoveryCode, RefreshToken, User
 from app.services.mfa import consume_recovery_code, consume_totp_step
 from tests.conftest import TEST_PASSWORD, TestingSessionLocal, sync_session_factory
 
+
+def test_blank_optional_mfa_and_oidc_settings_are_treated_as_unconfigured() -> None:
+    settings = Settings(
+        _env_file=None,
+        totp_encryption_key="",
+        oidc_issuer="",
+        oidc_client_id="",
+        oidc_client_secret="",
+        oidc_redirect_uri="",
+    )
+    assert settings.totp_encryption_key is None
+    assert settings.oidc_issuer is None
+    assert settings.oidc_client_id is None
+    assert settings.oidc_client_secret is None
+    assert settings.oidc_redirect_uri is None
 
 def _enable_totp_encryption(client: TestClient) -> None:
     key = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
