@@ -27,7 +27,7 @@ from app.core.mfa import (
 from app.core.security import REFRESH_TOKEN, decode_token, hash_password
 from app.models import MfaRecoveryCode, RefreshToken, User
 from app.services.mfa import consume_recovery_code, consume_totp_step
-from tests.conftest import TEST_PASSWORD, sync_session_factory
+from tests.conftest import TEST_PASSWORD, TestingSessionLocal, sync_session_factory
 
 
 def _enable_totp_encryption(client: TestClient) -> None:
