@@ -257,12 +257,37 @@ async def _validate_id_token(
         header = jwt.get_unverified_header(id_token)
         if header.get("alg") != "RS256" or not header.get("kid"):
             raise UnauthorizedError("Unsupported OIDC signing algorithm")
+    except jwt.PyJWTError as exc:
+        raise UnauthorizedError("OIDC ID token is invalid") from exc
+
+    # A provider/JWKS outage is an upstream dependency failure, not evidence
+    # that the caller supplied an invalid ID token.
+    try:
         response = await http.get(metadata["jwks_uri"])
         response.raise_for_status()
-        jwks = response.json().get("keys", [])
-        jwk = next((item for item in jwks if item.get("kid") == header["kid"]), None)
-        if jwk is None:
-            raise UnauthorizedError("OIDC signing key was not found")
+        jwks_payload = response.json()
+        if not isinstance(jwks_payload, dict) or not isinstance(
+            jwks_payload.get("keys"), list
+        ):
+            raise ValueError("OIDC JWKS response must contain a keys array")
+        jwks = jwks_payload["keys"]
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=502, detail="OIDC signing key retrieval failed"
+        ) from exc
+
+    jwk = next(
+        (
+            item
+            for item in jwks
+            if isinstance(item, dict) and item.get("kid") == header["kid"]
+        ),
+        None,
+    )
+    if jwk is None:
+        raise UnauthorizedError("OIDC signing key was not found")
+
+    try:
         key = jwt.PyJWK.from_dict(jwk, algorithm="RS256").key
         claims = jwt.decode(
             id_token,
@@ -273,7 +298,7 @@ async def _validate_id_token(
             options={"require": ["exp", "iat", "sub", "iss", "aud", "nonce"]},
             leeway=60,
         )
-    except (jwt.PyJWTError, httpx.HTTPError, ValueError, StopIteration) as exc:
+    except (jwt.PyJWTError, ValueError, TypeError) as exc:
         raise UnauthorizedError("OIDC ID token is invalid") from exc
 
     if claims.get("nonce") != expected_nonce or not claims.get("sub"):
