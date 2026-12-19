@@ -123,7 +123,6 @@ def test_password_login_requires_mfa_and_challenge_is_one_use(
     assert replay.status_code == 401
 
 
-
 def test_mfa_setup_enable_encrypts_secret_and_revokes_existing_refresh_sessions(
     client: TestClient,
 ) -> None:
