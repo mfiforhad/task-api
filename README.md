@@ -62,7 +62,14 @@ migration before changing the key. The setup endpoint returns an authenticator-a
 provisioning URI. Enabling MFA returns recovery codes once; store them securely. Login
 then returns an MFA challenge instead of access/refresh tokens until a TOTP or unused
 recovery code is verified. MFA verification is rate-limited, and consumed TOTP steps,
-recovery codes, and challenges cannot be replayed.
+recovery codes, and challenges cannot be replayed. To replace recovery codes, first
+call `POST /api/v1/auth/reauthenticate` with the account password and a current TOTP
+or unused recovery code, then call
+`POST /api/v1/auth/mfa/recovery-codes/regenerate`. Regeneration invalidates every
+previous recovery code, returns ten new codes once, and consumes the recent-authentication
+proof. If the authenticator and all recovery codes are lost, the application provides no
+email-only MFA bypass; operators must use an independently verified account-recovery
+process outside this API.
 
 OIDC is optional. Configure `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`,
 and `OIDC_REDIRECT_URI` together, and register the exact callback URL
@@ -167,6 +174,7 @@ configuration must be tested against the actual identity provider before product
 | POST | `/api/v1/auth/mfa/setup` | Create an encrypted TOTP secret and provisioning URI |
 | POST | `/api/v1/auth/mfa/enable` | Verify TOTP and enable MFA; returns one-time recovery codes |
 | POST | `/api/v1/auth/mfa/verify` | Exchange an MFA challenge for access/refresh tokens |
+| POST | `/api/v1/auth/mfa/recovery-codes/regenerate` | Replace recovery codes after fresh password and MFA re-authentication |
 | POST | `/api/v1/auth/mfa/disable` | Disable MFA after recent re-authentication |
 | GET | `/api/v1/auth/oauth/login` | Start optional OIDC authorization-code login with PKCE |
 | GET | `/api/v1/auth/oauth/callback` | Validate OIDC response and complete login/linking |
