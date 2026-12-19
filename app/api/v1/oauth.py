@@ -269,7 +269,7 @@ async def _validate_id_token(
         if not isinstance(jwks_payload, dict) or not isinstance(
             jwks_payload.get("keys"), list
         ):
-            raise ValueError("OIDC JWKS response must contain a keys array")
+            raise TypeError("OIDC JWKS response must contain a keys array")
         jwks = jwks_payload["keys"]
     except (httpx.HTTPError, ValueError, TypeError) as exc:
         raise HTTPException(
