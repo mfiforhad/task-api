@@ -50,7 +50,7 @@ def decrypt_totp_secret(envelope: str, settings: Settings) -> str:
         raw = base64.b64decode(
             encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True
         )
-    except (ValueError, base64.binascii.Error) as exc:
+    except (ValueError, binascii.Error) as exc:
         raise ValueError("Invalid TOTP ciphertext encoding") from exc
     if len(raw) <= 12:
         raise ValueError("Invalid TOTP ciphertext")
